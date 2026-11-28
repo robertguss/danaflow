@@ -1,0 +1,33 @@
+services:
+  - type: web
+    name: danaflow
+    runtime: docker
+    plan: standard
+    healthCheckPath: /health
+    disk:
+      name: danaflow-modb
+      mountPath: /var/data
+      sizeGB: 10
+    envVars:
+      - key: PORT
+        value: "8095"
+      - key: DANAFLOW_BIND
+        value: "0.0.0.0"
+      - key: DANAFLOW_AUTH
+        value: "required"
+      - key: DANAFLOW_ENV
+        value: "prod"
+      - key: DANAFLOW_DB_PATH
+        value: /var/data/danaflow.modb
+      - key: DANAFLOW_MANIFEST
+        value: /var/data/project/danaflow.toml
+      - key: ARVO_SECRET_KEY
+        generateValue: true
+      - key: DANAFLOW_API_TOKEN
+        sync: false
+      - key: DANAFLOW_ADMIN_EMAIL
+        value: admin@danaflow.local
+      - key: DANAFLOW_ADMIN_PASSWORD
+        sync: false
+      - key: DANAFLOW_ALERT_WEBHOOK_URL
+        sync: false

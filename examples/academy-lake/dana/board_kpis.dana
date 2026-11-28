@@ -1,0 +1,53 @@
+## Zero-PII board summary KPIs aggregated from `stg_enrollments` with k>=10 suppression.
+module BoardKpis
+
+schema StgEnrollment
+  student_id: Text [pii]
+  cohort_year: Int
+  course_id: Text
+  department: Text
+  term: Text
+  gpa: Float [ferpa]
+  status: Text [ferpa]
+end
+
+fn compute_board_kpis(db: ReadDB(AcademyDb))
+  db.table(StgEnrollment, from: "stg_enrollments")
+    |> summarize(
+      unique_students: count_distinct(.student_id),
+      terms_active: count_distinct(.term),
+      total_enrollments: count(),
+      completed_count: count_if(.status == "completed"),
+      mean_gpa: mean(.gpa) ?? 0.0
+    )
+    |> suppress_small_groups(min: 10, distinct_by: .student_id)
+end
+
+fn main(db: ReadDB(AcademyDb), out: WriteFiles("exports/"), console: Console) : Int
+  summary = compute_board_kpis(db)
+  try out.write_csv("board_kpis.csv", summary, sanitize_formulas: true)
+  console.print("{\"row_count\":#{summary.count()}}")
+  0
+end
+
+test "summarizes institution-wide KPIs without leaking student PII"
+  rows = table
+    | student_id | cohort_year | course_id | department | term     | gpa | status      |
+    | "S1"       | 2025        | "THEO501" | "Theology" | "2026SP" | 3.8 | "completed" |
+    | "S2"       | 2025        | "THEO501" | "Theology" | "2026SP" | 3.6 | "completed" |
+    | "S3"       | 2025        | "THEO501" | "Theology" | "2026SP" | 3.5 | "completed" |
+    | "S4"       | 2025        | "THEO501" | "Theology" | "2026SP" | 3.7 | "completed" |
+    | "S5"       | 2025        | "THEO501" | "Theology" | "2026SP" | 3.1 | "withdrawn" |
+    | "S6"       | 2025        | "THEO501" | "Theology" | "2026SP" | 3.9 | "completed" |
+    | "S7"       | 2025        | "THEO501" | "Theology" | "2026SP" | 3.4 | "completed" |
+    | "S8"       | 2025        | "THEO501" | "Theology" | "2026SP" | 3.2 | "completed" |
+    | "S9"       | 2025        | "THEO501" | "Theology" | "2026SP" | 3.8 | "completed" |
+    | "S10"      | 2025        | "THEO501" | "Theology" | "2026SP" | 3.6 | "completed" |
+  end
+  db = DB.in_memory(AcademyDb, {"stg_enrollments": rows})
+  kpi = compute_board_kpis(db)
+  assert kpi.count() == 1
+  row = kpi.first!
+  assert row.unique_students == 10
+  assert row.completed_count == 9
+end

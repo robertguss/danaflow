@@ -1,0 +1,269 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+DANAFLOW_ROOT="${DANAFLOW_ROOT:-$(cd "$SCRIPT_DIR/.." && pwd)}"
+
+resolve_bin() {
+  local preferred="$1"
+  shift
+  if [[ -n "$preferred" && -x "$preferred" ]]; then
+    printf '%s\n' "$preferred"
+    return 0
+  fi
+  for cand in "$@"; do
+    if command -v "$cand" >/dev/null 2>&1; then
+      command -v "$cand"
+      return 0
+    fi
+  done
+  return 1
+}
+
+MO_BIN="$(resolve_bin "${MO:-}" mo "$HOME/.local/bin/mo" /usr/local/bin/mo || true)"
+if [[ -z "$MO_BIN" ]]; then
+  echo "danaflow: could not locate 'mo' binary on PATH (set MO=/path/to/mo)" >&2
+  exit 127
+fi
+
+if [[ -z "${DANA_BIN:-}" ]]; then
+  DANA_BIN="$(resolve_bin "" dana "$HOME/.local/bin/dana" /usr/local/bin/dana || true)"
+  if [[ -n "$DANA_BIN" ]]; then
+    export DANA_BIN
+  fi
+fi
+
+# Ensure ~/.local/bin tools (dana, mo, uv, sqlkeel, etc.) are reachable in subshells.
+case ":${PATH}:" in
+  *":$HOME/.local/bin:"*) ;;
+  *) export PATH="$HOME/.local/bin:$PATH" ;;
+esac
+
+usage() {
+  cat <<'EOF'
+DanaFlow — Declarative Polyglot Data Asset Orchestrator & Governance Control Plane
+
+Usage:
+  danaflow dev [MANIFEST] [--port 8095] [--bind 127.0.0.1] [--env local]
+  danaflow serve [MANIFEST] [--port 8095] [--bind 0.0.0.0] [--env prod]
+  danaflow plan [MANIFEST] [--select a,b] [--from a] [--stale] [--mermaid]
+  danaflow doctor [MANIFEST] [--env ENV]
+  danaflow materialize [MANIFEST] [--select a,b] [--from a] [--stale] [--stage] [--label STR] [--partition KEY]
+  danaflow backfill [MANIFEST] --asset KEY --partitions k1,k2,...
+  danaflow promote <WORLD_ID> [MANIFEST] [--env prod]
+  danaflow rollback --version N [MANIFEST] [--env prod]
+  danaflow init [--name NAME] [--write]
+  danaflow import <runkeel|dbt> <PATH>
+  danaflow mcp [--url http://127.0.0.1:8095/mcp] [--token TOKEN]
+EOF
+}
+
+sync_public_assets() {
+  local project_dir="$1"
+  local src_public="$DANAFLOW_ROOT/public"
+  local dst_public="$project_dir/.danaflow/public"
+  if [[ -d "$src_public" ]]; then
+    rm -rf "$dst_public"
+    mkdir -p "$dst_public"
+    cp -R "$src_public/." "$dst_public/"
+  fi
+}
+
+resolve_manifest_and_dir() {
+  local raw_manifest=""
+  local env_override=""
+  local args=("$@")
+  local i=0
+  while [[ $i -lt ${#args[@]} ]]; do
+    local a="${args[$i]}"
+    if [[ "$a" == "--manifest" && $((i + 1)) -lt ${#args[@]} ]]; then
+      raw_manifest="${args[$((i + 1))]}"
+      i=$((i + 2))
+      continue
+    elif [[ "$a" == --manifest=* ]]; then
+      raw_manifest="${a#--manifest=}"
+    elif [[ "$a" == "--env" && $((i + 1)) -lt ${#args[@]} ]]; then
+      env_override="${args[$((i + 1))]}"
+      i=$((i + 2))
+      continue
+    elif [[ "$a" == --env=* ]]; then
+      env_override="${a#--env=}"
+    elif [[ "$a" == *.toml && "$a" != -* && -z "$raw_manifest" ]]; then
+      raw_manifest="$a"
+    fi
+    i=$((i + 1))
+  done
+
+  if [[ -z "$raw_manifest" ]]; then
+    raw_manifest="${DANAFLOW_MANIFEST:-danaflow.toml}"
+  fi
+
+  local abs_manifest=""
+  if [[ "$raw_manifest" = /* ]]; then
+    abs_manifest="$raw_manifest"
+  else
+    abs_manifest="$(pwd)/$raw_manifest"
+  fi
+  RESOLVED_PROJECT_DIR="$(cd "$(dirname "$abs_manifest")" && pwd)"
+  RESOLVED_MANIFEST_FILE="$(basename "$abs_manifest")"
+  RESOLVED_ENV="$env_override"
+}
+
+run_server_cmd() {
+  local mode="$1"
+  shift
+  local bind_host="${DANAFLOW_BIND:-}"
+  local port="${PORT:-8095}"
+  local env_name="${DANAFLOW_ENV:-}"
+  local manifest_arg=""
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --port) port="$2"; shift 2 ;;
+      --port=*) port="${1#--port=}"; shift ;;
+      --bind|--host) bind_host="$2"; shift 2 ;;
+      --bind=*|--host=*) bind_host="${1#*=}"; shift ;;
+      --env) env_name="$2"; shift 2 ;;
+      --env=*) env_name="${1#*=}"; shift ;;
+      --manifest) manifest_arg="$2"; shift 2 ;;
+      --manifest=*) manifest_arg="${1#--manifest=}"; shift ;;
+      -h|--help) usage; exit 0 ;;
+      *.toml) manifest_arg="$1"; shift ;;
+      *) echo "danaflow $mode: unexpected argument '$1'" >&2; exit 2 ;;
+    esac
+  done
+
+  if [[ "$mode" == "dev" ]]; then
+    bind_host="${bind_host:-127.0.0.1}"
+    env_name="${env_name:-local}"
+    if [[ "$bind_host" == "127.0.0.1" || "$bind_host" == "localhost" || "$bind_host" == "::1" ]]; then
+      export DANAFLOW_AUTH="${DANAFLOW_AUTH:-off}"
+    fi
+  else
+    bind_host="${bind_host:-0.0.0.0}"
+    env_name="${env_name:-prod}"
+    export DANAFLOW_AUTH="${DANAFLOW_AUTH:-required}"
+  fi
+
+  local pass_manifest="${manifest_arg:-${DANAFLOW_MANIFEST:-danaflow.toml}}"
+  resolve_manifest_and_dir --manifest "$pass_manifest"
+
+  export DANAFLOW_BIND="$bind_host"
+  export MO_SERVE_BIND="$bind_host"
+  export DANAFLOW_ENV="$env_name"
+  export DANAFLOW_MANIFEST="$RESOLVED_MANIFEST_FILE"
+  export PORT="$port"
+
+  cd "$RESOLVED_PROJECT_DIR"
+  mkdir -p .danaflow
+
+  if [[ "$mode" == "serve" ]]; then
+    "$MO_BIN" run --root "$RESOLVED_PROJECT_DIR" "$DANAFLOW_ROOT/main.mo" auth-check >/dev/null
+  fi
+
+  sync_public_assets "$RESOLVED_PROJECT_DIR"
+  "$MO_BIN" run --root "$RESOLVED_PROJECT_DIR" "$DANAFLOW_ROOT/main.mo" seed-sync >/dev/null || true
+
+  exec "$MO_BIN" serve "$DANAFLOW_ROOT/main.mo" --bind "$bind_host" --port "$port" --data "$RESOLVED_PROJECT_DIR"
+}
+
+run_mcp_stdio() {
+  local url="http://127.0.0.1:${PORT:-8095}/mcp"
+  local token="${DANAFLOW_API_TOKEN:-}"
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --url) url="$2"; shift 2 ;;
+      --token) token="$2"; shift 2 ;;
+      -h|--help) usage; exit 0 ;;
+      *) echo "danaflow mcp: unknown flag '$1'" >&2; exit 2 ;;
+    esac
+  done
+
+  exec python3 -u -c '
+import json
+import sys
+import urllib.error
+import urllib.request
+
+url = sys.argv[1]
+token = sys.argv[2]
+
+for raw_line in sys.stdin:
+    line = raw_line.strip()
+    if not line:
+        continue
+    req_id = None
+    try:
+        parsed = json.loads(line)
+        if isinstance(parsed, dict):
+            req_id = parsed.get("id")
+    except Exception:
+        pass
+
+    headers = {"Content-Type": "application/json", "Accept": "application/json"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+
+    req = urllib.request.Request(url, data=line.encode("utf-8"), headers=headers, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=120) as resp:
+            status = resp.status
+            body = resp.read().decode("utf-8").strip()
+            if status == 202 or not body:
+                continue
+            try:
+                compact = json.dumps(json.loads(body), separators=(",", ":"))
+            except Exception:
+                compact = body.replace("\n", " ")
+            sys.stdout.write(compact + "\n")
+            sys.stdout.flush()
+    except urllib.error.HTTPError as e:
+        err_body = e.read().decode("utf-8", errors="replace").strip()
+        if err_body:
+            try:
+                compact = json.dumps(json.loads(err_body), separators=(",", ":"))
+            except Exception:
+                compact = json.dumps({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32000, "message": err_body}})
+            sys.stdout.write(compact + "\n")
+            sys.stdout.flush()
+    except Exception as exc:
+        err = json.dumps({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32000, "message": str(exc)}})
+        sys.stdout.write(err + "\n")
+        sys.stdout.flush()
+' "$url" "$token"
+}
+
+SUB="${1:-help}"
+if [[ $# -gt 0 ]]; then
+  shift
+fi
+
+case "$SUB" in
+  help|--help|-h)
+    usage
+    exit 0
+    ;;
+  dev|serve)
+    run_server_cmd "$SUB" "$@"
+    ;;
+  mcp)
+    run_mcp_stdio "$@"
+    ;;
+  init|import)
+    exec "$MO_BIN" run --root "$(pwd)" "$DANAFLOW_ROOT/main.mo" "$SUB" "$@"
+    ;;
+  plan|doctor|materialize|backfill|promote|rollback|auth-check|seed-sync)
+    resolve_manifest_and_dir "$@"
+    export DANAFLOW_MANIFEST="$RESOLVED_MANIFEST_FILE"
+    if [[ -n "$RESOLVED_ENV" ]]; then
+      export DANAFLOW_ENV="$RESOLVED_ENV"
+    fi
+    cd "$RESOLVED_PROJECT_DIR"
+    exec "$MO_BIN" run --root "$RESOLVED_PROJECT_DIR" "$DANAFLOW_ROOT/main.mo" "$SUB" "$@" --manifest "$RESOLVED_MANIFEST_FILE"
+    ;;
+  *)
+    echo "danaflow: unknown command '$SUB'" >&2
+    usage >&2
+    exit 2
+    ;;
+esac

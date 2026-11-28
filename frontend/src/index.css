@@ -1,0 +1,40 @@
+@import "tailwindcss";
+
+@layer base {
+  :root {
+    --df-bg: #0b1118;
+    --df-surface: #121a24;
+    --df-surface-elevated: #172230;
+    --df-border: #253346;
+    --df-ink: #ecf2f8;
+    --df-muted: #93a4b8;
+    --df-accent: #38bdf8;
+    --df-emerald: #10b981;
+    --df-amber: #f59e0b;
+    --df-rose: #f43f5e;
+  }
+
+  html,
+  body {
+    background-color: var(--df-bg);
+    color: var(--df-ink);
+    font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    -webkit-font-smoothing: antialiased;
+    overflow-x: hidden;
+  }
+
+  code,
+  pre,
+  .font-mono {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+.df-canvas-grid {
+  background-image:
+    radial-gradient(rgba(56, 189, 248, 0.09) 1px, transparent 1px),
+    linear-gradient(to right, rgba(37, 51, 70, 0.22) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(37, 51, 70, 0.22) 1px, transparent 1px);
+  background-size: 24px 24px, 96px 96px, 96px 96px;
+}

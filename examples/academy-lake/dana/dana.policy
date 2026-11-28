@@ -1,0 +1,8 @@
+# Academy Lake zero-PII privacy policy (synthetic showcase only)
+version 1
+min_group_size 10
+forbid manual_declassify
+forbid repl_show_sensitive
+
+allow console tags []
+allow export "exports/" tags []

@@ -1,0 +1,9 @@
+[package]
+name = "danaflow"
+version = "0.1.0"
+
+[dependencies]
+arvo = { path = "/home/exedev/Projects/arvo" }
+arvo-modb = { path = "/home/exedev/Projects/arvo/packages/arvo-modb" }
+modb = { path = "/home/exedev/code/modb" }
+arvo-dana = { path = "/home/exedev/code/danabook/packages/arvo-dana" }

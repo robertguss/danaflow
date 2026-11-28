@@ -1,0 +1,64 @@
+[project]
+name = "academy-lake"
+policy = "dana/dana.policy"
+default_env = "local"
+dana_bin = "dana"
+
+[env.local]
+db = { AcademyDb = "sqlite://.danaflow/academy.sqlite" }
+virtual_env = "prod"
+auth = "off"
+
+[env.prod]
+db = { AcademyDb = "sqlite://.danaflow/academy.sqlite" }
+virtual_env = "prod"
+auth = "required"
+
+[partitions.term]
+kind = "static"
+values = ["2026SP", "2026FA"]
+
+[asset.raw_seed]
+group = "ingest"
+description = "Load synthetic zero-PII CSV fixture tables into local SQLite"
+owner = "data-eng"
+cmd = "python3 scripts/seed_sqlite.py"
+
+[asset.stg_enrollments]
+group = "staging"
+description = "Join synthetic enrollments, students, and courses inside a Virtual Data Env table"
+owner = "data-eng"
+sql = "sql/stg_enrollments.sql"
+dialect = "sqlite"
+db = "AcademyDb"
+materialization = "table"
+target_table = "stg_enrollments"
+deps = ["raw_seed"]
+checks = [
+  { name = "sqlkeel_lint", kind = "sqlkeel", blocking = false },
+  { name = "sqlite_row_sanity", kind = "cmd", cmd = "python3 scripts/check_stg.py", blocking = true }
+]
+
+[asset.retention_cohorts]
+group = "marts"
+description = "Privacy-checked term retention cohorts with k>=10 distinct-student suppression"
+owner = "ir-team"
+dana = "dana/retention_cohorts.dana"
+deps = ["stg_enrollments"]
+partitions = "term"
+schedule = "30 20 * * *"
+min_rows = 1
+checks = [{ name = "dana_tests", kind = "dana_test", blocking = true }]
+
+[asset.board_kpis]
+group = "exports"
+description = "Zero-PII institutional KPI export CSV for leadership"
+owner = "ir-team"
+dana = "dana/board_kpis.dana"
+deps = ["retention_cohorts"]
+min_rows = 1
+checks = [{ name = "dana_tests", kind = "dana_test", blocking = true }]
+
+[schedule.nightly_cohorts]
+cron = "30 20 * * *"
+assets = ["retention_cohorts"]

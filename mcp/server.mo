@@ -1,0 +1,752 @@
+## Streamable HTTP MCP (2025-03-26) control-plane server built on `Arvo.Mcp`.
+## Exposes 18 inspection/planning/stage/execution tools and 4 resources with live SSE sync.
+module Mcp.Server
+expose server_info,
+tool_defs,
+resource_defs,
+handle_mcp
+
+use Api
+use Arvo.Live
+use Arvo.Mcp
+use Auth.Guard
+use Command
+use Engine.Dag
+use Engine.Executor
+use Engine.Runner
+use Json
+use Manifest.Config
+use Store.ControlPlane
+use Store.Schema{db_path, store_err_text}
+
+fn server_info() : Mcp.ServerInfo
+  Mcp.ServerInfo(
+    name: "danaflow",
+    version: "0.1.0",
+    protocol_version: Mcp.default_protocol_version,
+    instructions: Some(
+      "DanaFlow control plane: inspect assets, column & [pii]/[ferpa] lineage, and failure dossiers (danaflow_get_run_dossier); test changes safely in Speculative Stage Mode via danaflow_stage_materialize + danaflow_stage_diff + danaflow_propose_promotion before promoting to prod."
+    )
+  )
+end
+
+fn str_prop(desc: Text) : Json
+  Json.Object({"type": Json.String("string"), "description": Json.String(desc)})
+end
+
+fn int_prop(desc: Text) : Json
+  Json.Object({"type": Json.String("integer"), "description": Json.String(desc)})
+end
+
+fn bool_prop(desc: Text) : Json
+  Json.Object({"type": Json.String("boolean"), "description": Json.String(desc)})
+end
+
+fn str_array_prop(desc: Text) : Json
+  Json.Object({
+    "type": Json.String("array"),
+    "description": Json.String(desc),
+    "items": Json.Object({"type": Json.String("string")})
+  })
+end
+
+## Exactly 18 MCP tools for AI-native pipeline exploration, triage, staging, and promotion.
+fn tool_defs() : List(Mcp.ToolDef)
+  [
+    Mcp.ToolDef(
+      name: "danaflow_list_assets",
+      description: "List all assets in the project with staleness status, fingerprints, groups, and [pii]/[ferpa] tags.",
+      input_schema: Mcp.object_schema(
+        {
+          "group": str_prop("Optional group filter"),
+          "staleness": str_prop("Optional staleness filter (fresh, code_changed, upstream_newer, check_failed, never_materialized)")
+        },
+        []
+      ),
+      read_only?: true
+    ),
+    Mcp.ToolDef(
+      name: "danaflow_get_asset",
+      description: "Get full metadata, columns, privacy provenance, recent observations, checks, and partition states for an asset.",
+      input_schema: Mcp.object_schema({"asset_key": str_prop("Asset key")}, ["asset_key"]),
+      read_only?: true
+    ),
+    Mcp.ToolDef(
+      name: "danaflow_column_lineage",
+      description: "Trace unified column-level and [pii]/[ferpa] lineage across Dana models and pure SQL models, optionally computing blast radius for a single column.",
+      input_schema: Mcp.object_schema(
+        {
+          "asset_key": str_prop("Optional asset key to filter blast radius"),
+          "column": str_prop("Optional column name to compute upstream/downstream blast radius")
+        },
+        []
+      ),
+      read_only?: true
+    ),
+    Mcp.ToolDef(
+      name: "danaflow_list_runs",
+      description: "List recent pipeline runs with trigger, mode (live|stage), status, duration, and World ID.",
+      input_schema: Mcp.object_schema(
+        {
+          "limit": int_prop("Max runs to return (default 20)"),
+          "status": str_prop("Optional status filter (queued, running, succeeded, failed, interrupted, staged)")
+        },
+        []
+      ),
+      read_only?: true
+    ),
+    Mcp.ToolDef(
+      name: "danaflow_get_run_dossier",
+      description: "Structured AI incident triage bundle for a run: step outcomes, scrubbed stdout/stderr logs, check verdicts, and asset explain diagnostics.",
+      input_schema: Mcp.object_schema({"run_id": str_prop("Run ID")}, ["run_id"]),
+      read_only?: true
+    ),
+    Mcp.ToolDef(
+      name: "danaflow_search",
+      description: "BM25+ full-text search across assets, columns, run summaries, and scrubbed step logs.",
+      input_schema: Mcp.object_schema(
+        {
+          "query": str_prop("Search query"),
+          "limit": int_prop("Max results (default 20)")
+        },
+        ["query"]
+      ),
+      read_only?: true
+    ),
+    Mcp.ToolDef(
+      name: "danaflow_doctor",
+      description: "Run static pre-flight diagnostics: TOML manifest syntax, DAG cycles, dana check --policy, and sqlkeel check.",
+      input_schema: Mcp.object_schema({}, []),
+      read_only?: true
+    ),
+    Mcp.ToolDef(
+      name: "danaflow_list_virtual_envs",
+      description: "List active and historical SQLMesh-style Virtual Data Environment snapshots for rollback inspection.",
+      input_schema: Mcp.object_schema({}, []),
+      read_only?: true
+    ),
+    Mcp.ToolDef(
+      name: "danaflow_verify_ledger",
+      description: "Cryptographically verify the MoDB _modb_audit hash chain and optionally export a Run Proof Receipt.",
+      input_schema: Mcp.object_schema(
+        {"run_id": str_prop("Optional run ID to include a full Run Proof Receipt")},
+        []
+      ),
+      read_only?: true
+    ),
+    Mcp.ToolDef(
+      name: "danaflow_plan",
+      description: "Compute topological waves, staleness status, fingerprints, and Mermaid graph without running steps.",
+      input_schema: Mcp.object_schema(
+        {
+          "selectors": str_array_prop("Asset selectors (e.g. ['+mart', 'stg'])"),
+          "from_asset": str_prop("Resume/run downstream from this asset key"),
+          "stale_only": bool_prop("Restrict selection to stale assets and their downstreams")
+        },
+        []
+      ),
+      read_only?: true
+    ),
+    Mcp.ToolDef(
+      name: "danaflow_stage_materialize",
+      description: "Safely execute assets in Speculative Stage Mode (dana dry-run + shadow Virtual Env tables + Before/After Data Diff) inside a MoDB World without mutating prod.",
+      input_schema: Mcp.object_schema(
+        {
+          "selectors": str_array_prop("Optional asset selectors"),
+          "label": str_prop("Human-readable label for the stage branch"),
+          "partition": str_prop("Optional partition key")
+        },
+        []
+      ),
+      read_only?: false
+    ),
+    Mcp.ToolDef(
+      name: "danaflow_stage_diff",
+      description: "Inspect the Before-vs-After Data Diff, schema changes, and join fan-out warnings for a Stage World.",
+      input_schema: Mcp.object_schema({"world_id": str_prop("Stage World ID")}, ["world_id"]),
+      read_only?: true
+    ),
+    Mcp.ToolDef(
+      name: "danaflow_propose_promotion",
+      description: "Attach an AI remediation / promotion summary to a verified Stage World for 1-click human approval in the UI.",
+      input_schema: Mcp.object_schema(
+        {
+          "world_id": str_prop("Stage World ID"),
+          "summary": str_prop("Concise verification summary explaining what changed and check status")
+        },
+        ["world_id", "summary"]
+      ),
+      read_only?: false
+    ),
+    Mcp.ToolDef(
+      name: "danaflow_materialize",
+      description: "Execute live asset materialization (respecting staleness and topological waves).",
+      input_schema: Mcp.object_schema(
+        {
+          "selectors": str_array_prop("Optional asset selectors"),
+          "from_asset": str_prop("Optional resume-from asset key"),
+          "stale_only": bool_prop("Only materialize stale assets and downstreams"),
+          "partition": str_prop("Optional partition key"),
+          "async_queue": bool_prop("Queue for background worker instead of waiting inline (default false)")
+        },
+        []
+      ),
+      read_only?: false
+    ),
+    Mcp.ToolDef(
+      name: "danaflow_backfill",
+      description: "Run a bounded partition backfill for an asset across specified partition keys.",
+      input_schema: Mcp.object_schema(
+        {
+          "asset_key": str_prop("Partitioned asset key"),
+          "partition_keys": str_array_prop("Explicit list of partition keys to backfill")
+        },
+        ["asset_key", "partition_keys"]
+      ),
+      read_only?: false
+    ),
+    Mcp.ToolDef(
+      name: "danaflow_promote_env",
+      description: "Atomically promote a Stage World's fingerprinted physical tables into target_env (default 'prod') views and land the MoDB World.",
+      input_schema: Mcp.object_schema(
+        {
+          "world_id": str_prop("Stage World ID to promote"),
+          "target_env": str_prop("Target virtual environment (default 'prod')")
+        },
+        ["world_id"]
+      ),
+      read_only?: false
+    ),
+    Mcp.ToolDef(
+      name: "danaflow_rollback_env",
+      description: "Instant 1-click Virtual Environment view rollback to a prior recorded version.",
+      input_schema: Mcp.object_schema(
+        {
+          "env_name": str_prop("Virtual environment name (default 'prod')"),
+          "version": int_prop("Historical snapshot version integer to restore")
+        },
+        ["version"]
+      ),
+      read_only?: false
+    ),
+    Mcp.ToolDef(
+      name: "danaflow_toggle_schedule",
+      description: "Enable or pause a declared cron schedule or sensor.",
+      input_schema: Mcp.object_schema(
+        {
+          "schedule_key": str_prop("Schedule key (e.g. 'cron::retention' or 'sensor::inbox')"),
+          "enabled": bool_prop("true to enable, false to pause")
+        },
+        ["schedule_key", "enabled"]
+      ),
+      read_only?: false
+    )
+  ]
+end
+
+## Exactly 4 MCP resources exposed by `resources/list`.
+fn resource_defs() : List(Mcp.ResourceDef)
+  [
+    Mcp.ResourceDef(
+      uri: "danaflow://manifest",
+      name: "Project danaflow.toml",
+      description: "Active declarative project manifest",
+      mime_type: "application/toml"
+    ),
+    Mcp.ResourceDef(
+      uri: "danaflow://lineage/graph",
+      name: "Unified Column & Privacy Lineage Graph",
+      description: "JSON asset DAG, column edges, and [pii]/[ferpa] provenance",
+      mime_type: "application/json"
+    ),
+    Mcp.ResourceDef(
+      uri: "danaflow://policy",
+      name: "Active dana.policy",
+      description: "Organizational PII/FERPA k-anonymity enforcement policy",
+      mime_type: "text/plain"
+    ),
+    Mcp.ResourceDef(
+      uri: "danaflow://guide/danaflow",
+      name: "DanaFlow Agent Guide",
+      description: "Workflow guide for AI operators triaging failures and staging pipeline diffs",
+      mime_type: "text/markdown"
+    )
+  ]
+end
+
+fn guide_markdown() : Text
+  [
+    "# DanaFlow AI Operator Guide",
+    "",
+    "1. **Orient:** Call `danaflow_list_assets` and `danaflow_doctor` to see staleness & policy status.",
+    "2. **Diagnose failures:** Call `danaflow_list_runs(status: 'failed')` then `danaflow_get_run_dossier(run_id)`.",
+    "3. **Trace columns & privacy:** Call `danaflow_column_lineage(asset_key, column)` to inspect [pii]/[ferpa] blast radius.",
+    "4. **Safe testing:** NEVER mutate production blindly. Run `danaflow_stage_materialize` -> `danaflow_stage_diff` -> `danaflow_propose_promotion`.",
+    "5. **Promote or rollback:** Use `danaflow_promote_env` after verification or `danaflow_rollback_env` to restore any prior snapshot."
+  ].join("\n")
+end
+
+fn publish_live(res: Api.Response, action: Text) : Api.Response
+  r1 = Live.invalidate_inertia(res, ["workspace:danaflow"], [], Some(action))
+  Live.publish(r1, "workspace:danaflow", "danaflow.event", Json.Object({"action": Json.String(action)}))
+end
+
+fn req_text(args: Json, key: Text) : Result(Text, Text)
+  v = (args.text_at(key) or "").trim
+  if v.empty?: Error("missing required parameter '#{key}'") else: Ok(v)
+end
+
+fn str_list_arg(args: Json, key: Text) : List(Text)
+  case args.list_at(key)
+    None: []
+    Some(xs):
+      xs.filter_map(
+        fn(it)
+          case it
+            Json.String(s) if not s.trim.empty?: Some(s.trim)
+            Json.Null | Json.Boolean(_) | Json.Number(_) | Json.String(_) | Json.Array(_) | Json.Object(
+              _
+            ): None
+          end
+        end
+      )
+  end
+end
+
+fn handle_read_resource(
+  rf: ReadFiles,
+  cmd: Command,
+  env: Env,
+  rpc_id: Mcp.RpcId,
+  uri: Text
+) : Api.Response
+  if uri == "danaflow://manifest"
+    mpath = Runner.manifest_path(env)
+    txt = case rf.read_text(mpath)
+      Ok(t): t
+      Error(e): "# error reading #{mpath}: #{e}"
+    end
+    Mcp.resource_response(
+      rpc_id,
+      [Mcp.ResourceContent(uri: uri, mime_type: "application/toml", text: txt)]
+    )
+  else if uri == "danaflow://lineage/graph"
+    out_txt = case Runner.build_lineage_payload(rf, cmd, env, None, None)
+      Ok(j): j.pretty
+      Error(e): Json.Object({"error": Json.String(e)}).to_text
+    end
+    Mcp.resource_response(
+      rpc_id,
+      [Mcp.ResourceContent(uri: uri, mime_type: "application/json", text: out_txt)]
+    )
+  else if uri == "danaflow://policy"
+    m = Config.load_manifest(rf, Runner.manifest_path(env), env)
+    pol_txt = case m
+      Ok(man):
+        case man.project.policy
+          Some(pp):
+            case rf.read_text(pp)
+              Ok(t): t
+              Error(e): "# failed reading #{pp}: #{e}"
+            end
+          None: "# No project.policy configured in danaflow.toml"
+        end
+      Error(ce): "# manifest error: #{Config.config_err_text(ce)}"
+    end
+    Mcp.resource_response(
+      rpc_id,
+      [Mcp.ResourceContent(uri: uri, mime_type: "text/plain", text: pol_txt)]
+    )
+  else if uri == "danaflow://guide/danaflow"
+    Mcp.resource_response(
+      rpc_id,
+      [Mcp.ResourceContent(uri: uri, mime_type: "text/markdown", text: guide_markdown())]
+    )
+  else
+    Mcp.json_rpc_error(
+      rpc_id,
+      Mcp.RpcError(code: Mcp.err_invalid_params, message: "unknown resource '#{uri}'", data: None)
+    )
+  end
+end
+
+## Handles `POST /mcp` JSON-RPC 2.0 requests (auth-gated when `DANAFLOW_AUTH=required` or non-loopback).
+fn handle_mcp(
+  req: Api.Request,
+  files: Files,
+  cmd: Command,
+  net: Network,
+  clock: Clock,
+  rng: SecureRandom,
+  env: Env
+) : Api.Response
+  rf = files.read_only
+  case Guard.authorize_request(req, rf, clock, env)
+    Error(_):
+      return Api.json_response(401, Json.Object({"error": Json.String("unauthorized MCP caller")}))
+    Ok(_principal): Unit
+  end
+  dbp = db_path(env)
+
+  case Mcp.dispatch(req, server_info(), tool_defs(), resource_defs())
+    Mcp.Respond(resp): resp
+    Mcp.ReadResource(id: rpc_id, uri: uri): handle_read_resource(rf, cmd, env, rpc_id, uri)
+    Mcp.CallTool(id: rpc_id, name: name, arguments: args):
+      if name == "danaflow_list_assets"
+        _sync = Runner.load_and_sync(files, cmd, clock, env, false, "mcp")
+        case ControlPlane.list_assets(rf, dbp)
+          Error(se): Mcp.tool_error(rpc_id, store_err_text(se))
+          Ok(all):
+            grp = (args.text_at("group") or "").trim
+            stl = (args.text_at("staleness") or "").trim
+            filtered = all.filter(
+              fn(a)
+                (grp.empty? or a.group == grp) and (stl.empty? or a.staleness == stl)
+              end
+            )
+            Mcp.tool_ok(
+              rpc_id,
+              "#{filtered.size} asset(s) matched.",
+              Some(Json.Object({"assets": filtered.to_json}))
+            )
+        end
+      else if name == "danaflow_get_asset"
+        ak = case req_text(args, "asset_key")
+          Ok(v): v
+          Error(e): return Mcp.tool_error(rpc_id, e)
+        end
+        _sync = Runner.load_and_sync(files, cmd, clock, env, true, "mcp")
+        case ControlPlane.get_asset(rf, dbp, ak)
+          Error(se): Mcp.tool_error(rpc_id, store_err_text(se))
+          Ok(None): Mcp.tool_error(rpc_id, "asset '#{ak}' not found")
+          Ok(Some(a)):
+            obs = case ControlPlane.list_observations(rf, dbp, ak, 30)
+              Ok(xs): xs
+              Error(_): []
+            end
+            chks = case ControlPlane.list_checks_for_asset(rf, dbp, ak, 20)
+              Ok(xs): xs
+              Error(_): []
+            end
+            parts = case ControlPlane.list_partitions(rf, dbp, ak)
+              Ok(xs): xs
+              Error(_): []
+            end
+            Mcp.tool_ok(
+              rpc_id,
+              "Asset #{a.key} (#{a.kind_tag} | #{a.staleness} | tags=#{a.privacy_tags.join(",")})",
+              Some(
+                Json.Object({
+                  "asset": a.to_json,
+                  "observations": obs.to_json,
+                  "checks": chks.to_json,
+                  "partitions": parts.to_json
+                })
+              )
+            )
+        end
+      else if name == "danaflow_column_lineage"
+        case Runner.build_lineage_payload(
+          rf,
+          cmd,
+          env,
+          args.text_at("asset_key"),
+          args.text_at("column")
+        )
+          Error(e): Mcp.tool_error(rpc_id, e)
+          Ok(j): Mcp.tool_ok(rpc_id, "Computed column & privacy lineage.", Some(j))
+        end
+      else if name == "danaflow_list_runs"
+        lim = args.int_at("limit") or 20
+        st_filt = (args.text_at("status") or "").trim
+        case ControlPlane.list_runs(rf, dbp, lim)
+          Error(se): Mcp.tool_error(rpc_id, store_err_text(se))
+          Ok(rs):
+            filtered = if st_filt.empty?: rs else: rs.filter(fn(r) r.status == st_filt end)
+            Mcp.tool_ok(
+              rpc_id,
+              "#{filtered.size} run(s).",
+              Some(Json.Object({"runs": filtered.to_json}))
+            )
+        end
+      else if name == "danaflow_get_run_dossier"
+        rid = case req_text(args, "run_id")
+          Ok(v): v
+          Error(e): return Mcp.tool_error(rpc_id, e)
+        end
+        case ControlPlane.get_run(rf, dbp, rid)
+          Error(se): Mcp.tool_error(rpc_id, store_err_text(se))
+          Ok(None): Mcp.tool_error(rpc_id, "run '#{rid}' not found")
+          Ok(Some(run_r)):
+            steps = case ControlPlane.list_step_runs(rf, dbp, rid)
+              Ok(xs): xs
+              Error(_): []
+            end
+            chks = case ControlPlane.list_checks_for_run(rf, dbp, rid)
+              Ok(xs): xs
+              Error(_): []
+            end
+            Mcp.tool_ok(
+              rpc_id,
+              "Run #{run_r.id}: status=#{run_r.status}, #{steps.size} step(s), #{chks.size} check(s).",
+              Some(
+                Json.Object({
+                  "run": run_r.to_json,
+                  "steps": steps.to_json,
+                  "checks": chks.to_json
+                })
+              )
+            )
+        end
+      else if name == "danaflow_search"
+        q = case req_text(args, "query")
+          Ok(v): v
+          Error(e): return Mcp.tool_error(rpc_id, e)
+        end
+        lim = args.int_at("limit") or 20
+        case ControlPlane.search_control_plane(rf, dbp, q, lim)
+          Error(se): Mcp.tool_error(rpc_id, store_err_text(se))
+          Ok(hits): Mcp.tool_ok(
+            rpc_id,
+            "Found #{hits.size} BM25+ hit(s) for '#{q}'.",
+            Some(Json.Object({"hits": hits.to_json}))
+          )
+        end
+      else if name == "danaflow_doctor"
+        case Config.load_manifest(rf, Runner.manifest_path(env), env)
+          Error(ce): Mcp.tool_error(rpc_id, Config.config_err_text(ce))
+          Ok(m):
+            doc = Executor.doctor_report(rf, cmd, m)
+            Mcp.tool_ok(
+              rpc_id,
+              "Doctor ok=#{doc.bool_at("ok") == Some(true)}",
+              Some(doc)
+            )
+        end
+      else if name == "danaflow_list_virtual_envs"
+        case ControlPlane.list_virtual_envs(rf, dbp)
+          Error(se): Mcp.tool_error(rpc_id, store_err_text(se))
+          Ok(snaps): Mcp.tool_ok(
+            rpc_id,
+            "#{snaps.size} Virtual Environment snapshot(s).",
+            Some(Json.Object({"snapshots": snaps.to_json}))
+          )
+        end
+      else if name == "danaflow_verify_ledger"
+        case args.text_at("run_id")
+          Some(rid) if not rid.trim.empty?:
+            case ControlPlane.build_proof_receipt(rf, dbp, rid.trim)
+              Error(se): Mcp.tool_error(rpc_id, store_err_text(se))
+              Ok(receipt): Mcp.tool_ok(rpc_id, "Verified ledger & built Run Proof Receipt for #{rid}.", Some(receipt))
+            end
+          Some(_) | None:
+            case ControlPlane.verify_ledger(rf, dbp)
+              Error(se): Mcp.tool_error(rpc_id, store_err_text(se))
+              Ok(rep): Mcp.tool_ok(
+                rpc_id,
+                "Ledger verified (#{rep.audit.entry_count} entries, tip=#{rep.audit.last_hash}).",
+                Some(
+                  Json.Object({
+                    "verified": Json.Boolean(true),
+                    "entry_count": Json.int(rep.audit.entry_count),
+                    "tip_hash": Json.String(rep.audit.last_hash),
+                    "invariants_checked": Json.int(rep.invariants_checked)
+                  })
+                )
+              )
+            end
+        end
+      else if name == "danaflow_plan"
+        sels = str_list_arg(args, "selectors")
+        fa = args.text_at("from_asset")
+        stale = args.bool_at("stale_only") or false
+        case Runner.preview_plan(rf, env, sels, fa, stale)
+          Error(e): Mcp.tool_error(rpc_id, e)
+          Ok((m, plan)):
+            mmd = Dag.to_mermaid(m, plan)
+            Mcp.tool_ok(
+              rpc_id,
+              "Planned #{plan.selected.size} asset(s) across #{plan.waves.size} wave(s).",
+              Some(
+                Json.Object({
+                  "selected": plan.selected.to_json,
+                  "waves": plan.waves.to_json,
+                  "mermaid": Json.String(mmd)
+                })
+              )
+            )
+        end
+      else if name == "danaflow_stage_materialize"
+        sels = str_list_arg(args, "selectors")
+        label = args.text_at("label") or "MCP Stage Preview"
+        part = args.text_at("partition")
+        case Runner.run_pipeline_sync(
+          files,
+          cmd,
+          net,
+          clock,
+          rng,
+          env,
+          sels,
+          None,
+          false,
+          part,
+          true,
+          label,
+          "mcp_stage",
+          "mcp"
+        )
+          Error(e): Mcp.tool_error(rpc_id, e)
+          Ok(res):
+            wid = case res.world_opt
+              Some(w): w.world_id
+              None: ""
+            end
+            resp = Mcp.tool_ok(
+              rpc_id,
+              "Staged #{res.steps.size} asset(s) in World #{wid} (prod untouched).",
+              Some(
+                Json.Object({
+                  "run": res.run_rec.to_json,
+                  "world": res.world_opt.to_json,
+                  "diffs": res.diffs.to_json
+                })
+              )
+            )
+            publish_live(resp, "mcp.stage")
+        end
+      else if name == "danaflow_stage_diff"
+        wid = case req_text(args, "world_id")
+          Ok(v): v
+          Error(e): return Mcp.tool_error(rpc_id, e)
+        end
+        case ControlPlane.get_world_meta(rf, dbp, wid)
+          Error(se): Mcp.tool_error(rpc_id, store_err_text(se))
+          Ok(None): Mcp.tool_error(rpc_id, "stage world '#{wid}' not found")
+          Ok(Some(wm)):
+            diff_j = case Json.parse(wm.diff_json)
+              Ok(j): j
+              Error(_): Json.Array([])
+            end
+            Mcp.tool_ok(
+              rpc_id,
+              "Stage World #{wm.world_id} (#{wm.status}): #{wm.label}",
+              Some(Json.Object({"world": wm.to_json, "diffs": diff_j}))
+            )
+        end
+      else if name == "danaflow_propose_promotion"
+        wid = case req_text(args, "world_id")
+          Ok(v): v
+          Error(e): return Mcp.tool_error(rpc_id, e)
+        end
+        summary = case req_text(args, "summary")
+          Ok(v): v
+          Error(e): return Mcp.tool_error(rpc_id, e)
+        end
+        case ControlPlane.stage_propose_promotion(files, dbp, clock, wid, summary)
+          Error(se): Mcp.tool_error(rpc_id, store_err_text(se))
+          Ok(updated):
+            resp = Mcp.tool_ok(rpc_id, "Attached promotion proposal to #{wid}.", Some(updated))
+            publish_live(resp, "mcp.propose")
+        end
+      else if name == "danaflow_materialize"
+        sels = str_list_arg(args, "selectors")
+        fa = args.text_at("from_asset")
+        stale = args.bool_at("stale_only") or false
+        part = args.text_at("partition")
+        async_q = args.bool_at("async_queue") or false
+        if async_q
+          case Runner.queue_and_broadcast(files, cmd, net, clock, rng, env, sels, fa, stale, part, "mcp", "mcp")
+            Error(e): Mcp.tool_error(rpc_id, e)
+            Ok(r):
+              resp = Mcp.tool_ok(rpc_id, "Queued run #{r.id} for background worker.", Some(Json.Object({"run": r.to_json})))
+              publish_live(resp, "mcp.queue")
+          end
+        else
+          case Runner.run_pipeline_sync(files, cmd, net, clock, rng, env, sels, fa, stale, part, false, "", "mcp", "mcp")
+            Error(e): Mcp.tool_error(rpc_id, e)
+            Ok(res):
+              resp = Mcp.tool_ok(
+                rpc_id,
+                "Run #{res.run_rec.id} finished with status=#{res.run_rec.status}.",
+                Some(Json.Object({"run": res.run_rec.to_json, "steps": res.steps.to_json}))
+              )
+              publish_live(resp, "mcp.materialize")
+          end
+        end
+      else if name == "danaflow_backfill"
+        ak = case req_text(args, "asset_key")
+          Ok(v): v
+          Error(e): return Mcp.tool_error(rpc_id, e)
+        end
+        pkeys = str_list_arg(args, "partition_keys")
+        return Mcp.tool_error(rpc_id, "partition_keys must be non-empty") if pkeys.empty?
+        var run_summaries = []
+        for pk in pkeys
+          case Runner.run_pipeline_sync(files, cmd, net, clock, rng, env, [ak], None, false, Some(pk), false, "", "backfill", "mcp")
+            Ok(res): run_summaries = run_summaries.append(res.run_rec.to_json)
+            Error(e): return Mcp.tool_error(rpc_id, "backfill failed on partition '#{pk}': #{e}")
+          end
+        end
+        resp = Mcp.tool_ok(
+          rpc_id,
+          "Backfilled #{pkeys.size} partition(s) for '#{ak}'.",
+          Some(Json.Object({"runs": Json.Array(run_summaries)}))
+        )
+        publish_live(resp, "mcp.backfill")
+      else if name == "danaflow_promote_env"
+        wid = case req_text(args, "world_id")
+          Ok(v): v
+          Error(e): return Mcp.tool_error(rpc_id, e)
+        end
+        target_env = args.text_at("target_env") or "prod"
+        case Runner.promote_world_live(files, cmd, net, clock, env, wid, target_env, "mcp")
+          Error(e): Mcp.tool_error(rpc_id, e)
+          Ok(snap):
+            resp = Mcp.tool_ok(
+              rpc_id,
+              "Promoted #{wid} -> #{snap.env_name} v#{snap.version}.",
+              Some(Json.Object({"snapshot": snap.to_json}))
+            )
+            publish_live(resp, "mcp.promote")
+        end
+      else if name == "danaflow_rollback_env"
+        ver = case args.int_at("version")
+          Some(v): v
+          None: return Mcp.tool_error(rpc_id, "missing required integer 'version'")
+        end
+        env_target = args.text_at("env_name") or "prod"
+        case Runner.rollback_env_live(files, cmd, net, clock, env, env_target, ver, "mcp")
+          Error(e): Mcp.tool_error(rpc_id, e)
+          Ok(snap):
+            resp = Mcp.tool_ok(
+              rpc_id,
+              "Rolled back #{snap.env_name} to v#{ver} (active snapshot v#{snap.version}).",
+              Some(Json.Object({"snapshot": snap.to_json}))
+            )
+            publish_live(resp, "mcp.rollback")
+        end
+      else if name == "danaflow_toggle_schedule"
+        sk = case req_text(args, "schedule_key")
+          Ok(v): v
+          Error(e): return Mcp.tool_error(rpc_id, e)
+        end
+        en = case args.bool_at("enabled")
+          Some(b): b
+          None: return Mcp.tool_error(rpc_id, "missing boolean 'enabled'")
+        end
+        case ControlPlane.toggle_schedule(files, dbp, clock, sk, en, "mcp")
+          Error(se): Mcp.tool_error(rpc_id, store_err_text(se))
+          Ok(rec):
+            resp = Mcp.tool_ok(
+              rpc_id,
+              "Schedule #{rec.key} enabled=#{rec.enabled}.",
+              Some(Json.Object({"schedule": rec.to_json}))
+            )
+            publish_live(resp, "mcp.schedule_toggle")
+        end
+      else
+        Mcp.tool_error(rpc_id, "unknown tool '#{name}'")
+      end
+  end
+end

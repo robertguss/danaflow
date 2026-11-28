@@ -1,0 +1,9 @@
+public/
+.danaflow/
+frontend/node_modules/
+frontend/dist/
+*.modb
+*.modb-lock
+*.tsbuildinfo
+.arvo/
+tmp/

@@ -1,0 +1,79 @@
+## Term-level retention cohorts computed directly from SQLite `stg_enrollments`
+## with privacy tags (`[pii]`, `[ferpa]`), SQL pushdown, and k>=10 small-cell suppression.
+module RetentionCohorts
+
+schema StgEnrollment
+  student_id: Text [pii]
+  cohort_year: Int
+  course_id: Text
+  department: Text
+  term: Text
+  gpa: Float [ferpa]
+  status: Text [ferpa]
+end
+
+fn parse_partition(args: Args) : Option(Text)
+  var take_next = false
+  for a in args.list
+    if take_next
+      return Some(a)
+    end
+    if a == "--partition"
+      take_next = true
+    end
+  end
+  if args.first != Some("--partition")
+    args.first
+  else
+    None
+  end
+end
+
+fn compute_term_cohorts(db: ReadDB(AcademyDb), term_filter: Option(Text))
+  base = db.table(StgEnrollment, from: "stg_enrollments")
+  scoped = case term_filter
+    Some(t): base |> where(.term == t)
+    None: base
+  end
+  scoped
+    |> group_by(.term)
+    |> summarize(
+      distinct_students: count_distinct(.student_id),
+      enrollments: count(),
+      completed_enrollments: count_if(.status == "completed"),
+      mean_gpa: mean(.gpa) ?? 0.0
+    )
+    |> suppress_small_groups(min: 10, distinct_by: .student_id)
+    |> sort_by(.term)
+end
+
+fn main(db: ReadDB(AcademyDb), args: Args, out: WriteFiles("exports/"), console: Console) : Int
+  part = parse_partition(args)
+  res = compute_term_cohorts(db, part)
+  try out.write_csv("retention_cohorts.csv", res, sanitize_formulas: true)
+  console.print("{\"row_count\":#{res.count()}}")
+  0
+end
+
+test "computes per-term retention cohorts enforcing k>=10 distinct students"
+  rows = table
+    | student_id | cohort_year | course_id | department | term     | gpa | status      |
+    | "S1"       | 2025        | "THEO501" | "Theology" | "2026SP" | 3.8 | "completed" |
+    | "S2"       | 2025        | "THEO501" | "Theology" | "2026SP" | 3.6 | "completed" |
+    | "S3"       | 2025        | "THEO501" | "Theology" | "2026SP" | 3.5 | "completed" |
+    | "S4"       | 2025        | "THEO501" | "Theology" | "2026SP" | 3.7 | "completed" |
+    | "S5"       | 2025        | "THEO501" | "Theology" | "2026SP" | 3.1 | "withdrawn" |
+    | "S6"       | 2025        | "THEO501" | "Theology" | "2026SP" | 3.9 | "completed" |
+    | "S7"       | 2025        | "THEO501" | "Theology" | "2026SP" | 3.4 | "completed" |
+    | "S8"       | 2025        | "THEO501" | "Theology" | "2026SP" | 3.2 | "completed" |
+    | "S9"       | 2025        | "THEO501" | "Theology" | "2026SP" | 3.8 | "completed" |
+    | "S10"      | 2025        | "THEO501" | "Theology" | "2026SP" | 3.6 | "completed" |
+    | "S11"      | 2025        | "THEO501" | "Theology" | "2026FA" | 3.9 | "completed" |
+  end
+  db = DB.in_memory(AcademyDb, {"stg_enrollments": rows})
+  cohorts = compute_term_cohorts(db, None)
+  assert cohorts.count() == 1
+  c = cohorts.first!
+  assert c.term == "2026SP"
+  assert c.distinct_students == 10
+end

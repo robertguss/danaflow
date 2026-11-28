@@ -1,0 +1,904 @@
+## Typed DanaFlow project manifest, `include` loader, `$VAR` resolver, and dbt/runkeel importers.
+module Manifest.Config
+expose ProjectConfig(..),
+EnvProfile(..),
+PartitionDef(..),
+AssetKind(..),
+MaterializationSpec(..),
+AssetCheckSpec(..),
+GuardrailSpec(..),
+SensorDef(..),
+AssetDef(..),
+Manifest(..),
+ConfigError(..),
+config_err_text,
+asset_kind_tag,
+materialization_tag,
+partition_keys,
+expand_env_vars,
+parse_duration_sec,
+load_manifest,
+parse_manifest_text,
+active_env_profile,
+resolve_db_bindings,
+resolve_wrapper,
+import_runkeel_toml,
+import_dbt_manifest,
+scan_project_toml
+
+use Date
+use Engine.Cron
+use Json
+use Manifest.Toml
+
+struct ProjectConfig
+  name: Text
+  policy: Option(Text)
+  schema_lock: Option(Text)
+  default_env: Text
+  include: List(Text)
+  secret_env_vars: List(Text)
+  dana_bin: Text
+  max_parallel: Int
+end
+
+struct EnvProfile
+  name: Text
+  wrapper: List(Text)
+  db_bindings: Map(Text, Text)
+  env_vars: Map(Text, Text)
+  alert_webhook: Option(Text)
+  virtual_env: Text
+  auth_mode: Text
+end
+
+enum PartitionDef
+  StaticPartitions(values: List(Text))
+  DailyPartitions(start_date: Text, end_date: Option(Text))
+  MonthlyPartitions(start_month: Text, end_month: Option(Text))
+end
+
+enum AssetKind
+  DanaAsset(file: Text, allow_export: List(Text), dialect: Text)
+  SqlAsset(file: Text, dialect: Text, db: Text)
+  KeelAsset(tool: Text, args: List(Text))
+  CommandAsset(cmd: Text)
+end
+
+enum MaterializationSpec
+  External
+  View
+  Table
+  IncrementalTime(time_column: Text, lookback_days: Int, unique_key: Option(Text))
+  IncrementalKey(unique_key: Text)
+  Scd2(unique_key: Text, updated_at: Text)
+end
+
+struct AssetCheckSpec
+  name: Text
+  kind: Text
+  cmd: Option(Text)
+  blocking: Bool
+end
+
+struct GuardrailSpec
+  min_rows: Option(Int)
+  max_row_drop_pct: Option(Int)
+  max_null_pct: Option(Int)
+  max_duration_ms: Option(Int)
+end
+
+struct SensorDef
+  name: Text
+  kind: Text
+  target_assets: List(Text)
+  target: Text
+  interval_sec: Int
+  enabled: Bool
+end
+
+struct AssetDef
+  key: Text
+  group: Text
+  description: Text
+  owner: Text
+  kind: AssetKind
+  deps: List(Text)
+  partitions: Option(Text)
+  schedule: Option(Text)
+  materialization: MaterializationSpec
+  target_table: Option(Text)
+  db: Option(Text)
+  checks: List(AssetCheckSpec)
+  guards: GuardrailSpec
+  artifacts: List(Text)
+  retries: Int
+  retry_backoff_sec: Int
+  timeout_sec: Int
+  concurrency_key: Option(Text)
+  tags: List(Text)
+  raw_toml_sig: Text
+end
+
+struct Manifest
+  root_path: Text
+  project: ProjectConfig
+  envs: Map(Text, EnvProfile)
+  partitions: Map(Text, PartitionDef)
+  assets: List(AssetDef)
+  sensors: List(SensorDef)
+  discovered_secret_vars: List(Text)
+end
+
+enum ConfigError
+  FileReadError(path: Text, reason: Text)
+  TomlSyntaxError(path: Text, error: Toml.TomlError)
+  ValidationError(reason: Text)
+end
+
+fn config_err_text(err: ConfigError) : Text
+  case err
+    FileReadError(path: p, reason: r): "#{p}: #{r}"
+    TomlSyntaxError(path: p, error: e): "#{p}:#{e.line}:#{e.col}: #{e.message}"
+    ValidationError(reason: r): r
+  end
+end
+
+fn asset_kind_tag(k: AssetKind) : Text
+  case k
+    DanaAsset(file: _, allow_export: _, dialect: _): "dana"
+    SqlAsset(file: _, dialect: _, db: _): "sql"
+    KeelAsset(tool: _, args: _): "keel"
+    CommandAsset(cmd: _): "cmd"
+  end
+end
+
+fn materialization_tag(m: MaterializationSpec) : Text
+  case m
+    External: "external"
+    View: "view"
+    Table: "table"
+    IncrementalTime(time_column: _, lookback_days: _, unique_key: _): "incremental_time"
+    IncrementalKey(unique_key: _): "incremental_key"
+    Scd2(unique_key: _, updated_at: _): "scd2"
+  end
+end
+
+fn is_var_char(c: Char) : Bool
+  c.ascii_letter? or c.ascii_digit? or c == '_'
+end
+
+## Expands `$VAR` and `${VAR}` references from `env` and returns `(expanded, referenced_var_names)`.
+fn expand_env_vars(raw: Text, env: Env) : (Text, List(Text))
+  return (raw, []) if not raw.contains?("$")
+  cs = raw.chars
+  n = cs.size
+  var out = []
+  var vars = []
+  var i = 0
+  while i < n
+    ch = cs.get(i) or ' '
+    if ch == '$' and i + 1 < n
+      nxt = cs.get(i + 1) or ' '
+      if nxt == '{'
+        var j = i + 2
+        var vname = []
+        while j < n and (cs.get(j) or ' ') != '}'
+          vname = vname.append(cs.get(j) or ' ')
+          j += 1
+        end
+        if j < n and (cs.get(j) or ' ') == '}'
+          key = Text.from_chars(vname)
+          vars = vars.append(key)
+          val = env.get(key) or ""
+          for vc in val.chars
+            out = out.append(vc)
+          end
+          i = j + 1
+          continue
+        end
+      else if nxt.ascii_letter? or nxt == '_'
+        var j = i + 1
+        var vname = []
+        while j < n and is_var_char(cs.get(j) or ' ')
+          vname = vname.append(cs.get(j) or ' ')
+          j += 1
+        end
+        key = Text.from_chars(vname)
+        vars = vars.append(key)
+        val = env.get(key) or ""
+        for vc in val.chars
+          out = out.append(vc)
+        end
+        i = j
+        continue
+      end
+    end
+    out = out.append(ch)
+    i += 1
+  end
+  (Text.from_chars(out), vars.unique)
+end
+
+## Parses duration text like `"30m"`, `"90s"`, `"2h"`, `"7d"` into whole seconds.
+fn parse_duration_sec(raw: Text) : Option(Int)
+  examples
+    parse_duration_sec("30m") == Some(1800)
+    parse_duration_sec("90s") == Some(90)
+    parse_duration_sec("2h") == Some(7200)
+    parse_duration_sec("3d") == Some(259200)
+  end
+
+  t = raw.trim.ascii_lowercase
+  return None if t.empty?
+  if t.ends_with?("ms")
+    raw_n = (t.drop_suffix("ms") or "").trim.to_int
+    case raw_n
+      Some(n): return Some(if n <= 0: 1 else: (n + 999).floor_div(1000))
+      None: return None
+    end
+  else if t.ends_with?("s")
+    return (t.drop_suffix("s") or "").trim.to_int
+  else if t.ends_with?("m")
+    n = try (t.drop_suffix("m") or "").trim.to_int
+    return Some(n * 60)
+  else if t.ends_with?("h")
+    n = try (t.drop_suffix("h") or "").trim.to_int
+    return Some(n * 3600)
+  else if t.ends_with?("d")
+    n = try (t.drop_suffix("d") or "").trim.to_int
+    return Some(n * 86400)
+  else
+    return t.to_int
+  end
+end
+
+fn parse_partition_def(name: Text, tbl: Map(Text, Json)) : Result(PartitionDef, ConfigError)
+  kind = (Toml.obj_str(tbl, "kind") or "static").trim.ascii_lowercase
+  if kind == "static"
+    vals = Toml.obj_str_list(tbl, "values")
+    return Error(ValidationError(reason: "partition '#{name}' requires non-empty values")) if vals.empty?
+    Ok(StaticPartitions(values: vals))
+  else if kind == "daily"
+    start = try Toml.obj_str(tbl, "start_date").or_fail(
+      ValidationError(reason: "daily partition '#{name}' requires start_date")
+    )
+    end_d = Toml.obj_str(tbl, "end_date")
+    Ok(DailyPartitions(start_date: start.trim, end_date: end_d))
+  else if kind == "monthly"
+    start = try Toml.obj_str(tbl, "start_month").or_fail(
+      ValidationError(reason: "monthly partition '#{name}' requires start_month")
+    )
+    end_m = Toml.obj_str(tbl, "end_month")
+    Ok(MonthlyPartitions(start_month: start.trim, end_month: end_m))
+  else
+    Error(ValidationError(reason: "unknown partition kind '#{kind}' on '#{name}'"))
+  end
+end
+
+## Generates ordered partition keys up to `today_utc` (capped safely at 180 keys).
+fn partition_keys(p: PartitionDef, today_utc: Date.Date) : List(Text)
+  case p
+    StaticPartitions(values: vs): vs
+    DailyPartitions(start_date: s, end_date: e):
+      start_d = case Date.parse_iso(s)
+        Some(d): d
+        None: return []
+      end
+      end_d = case e
+        Some(raw): Date.parse_iso(raw) or today_utc
+        None: today_utc
+      end
+      var out = []
+      var cur = start_d
+      var steps = 0
+      while cur <= end_d and steps < 180
+        out = out.append(cur.to_iso)
+        case cur.add_days(1)
+          Some(nx): cur = nx
+          None: break
+        end
+        steps += 1
+      end
+      out
+    MonthlyPartitions(start_month: s, end_month: e):
+      start_d = case Date.parse_iso("#{s}-01")
+        Some(d): d
+        None: return []
+      end
+      end_d = case e
+        Some(raw): Date.parse_iso("#{raw}-01") or today_utc.first_of_month
+        None: today_utc.first_of_month
+      end
+      var out = []
+      var cur = start_d
+      var steps = 0
+      while cur <= end_d and steps < 120
+        out = out.append(cur.year_month)
+        case cur.add_months(1)
+          Some(nx): cur = nx
+          None: break
+        end
+        steps += 1
+      end
+      out
+  end
+end
+
+fn parse_materialization(key: Text, tbl: Map(Text, Json)) : Result(MaterializationSpec, ConfigError)
+  raw = (Toml.obj_str(tbl, "materialization") or "external").trim.ascii_lowercase
+  if raw == "external"
+    Ok(External)
+  else if raw == "view"
+    Ok(View)
+  else if raw == "table"
+    Ok(Table)
+  else if raw == "incremental_time"
+    tcol = try Toml.obj_str(tbl, "time_column").or_fail(
+      ValidationError(reason: "asset '#{key}' incremental_time requires time_column")
+    )
+    lb_days = case Toml.obj_int(tbl, "lookback_days")
+      Some(d): d
+      None:
+        case Toml.obj_str(tbl, "lookback")
+          Some(s):
+            sec = parse_duration_sec(s) or 0
+            sec.floor_div(86400)
+          None: 0
+        end
+    end
+    Ok(
+      IncrementalTime(
+        time_column: tcol.trim,
+        lookback_days: if lb_days < 0: 0 else: lb_days,
+        unique_key: Toml.obj_str(tbl, "unique_key")
+      )
+    )
+  else if raw == "incremental_key"
+    uk = try Toml.obj_str(tbl, "unique_key").or_fail(
+      ValidationError(reason: "asset '#{key}' incremental_key requires unique_key")
+    )
+    Ok(IncrementalKey(unique_key: uk.trim))
+  else if raw == "scd2"
+    uk = try Toml.obj_str(tbl, "unique_key").or_fail(
+      ValidationError(reason: "asset '#{key}' scd2 requires unique_key")
+    )
+    ua = (Toml.obj_str(tbl, "updated_at") or "updated_at").trim
+    Ok(Scd2(unique_key: uk.trim, updated_at: ua))
+  else
+    Error(ValidationError(reason: "asset '#{key}' has unknown materialization '#{raw}'"))
+  end
+end
+
+fn parse_asset(key: Text, tbl: Map(Text, Json)) : Result(AssetDef, ConfigError)
+  dana_path = Toml.obj_str(tbl, "dana")
+  sql_path = Toml.obj_str(tbl, "sql")
+  keel_tool = Toml.obj_str(tbl, "keel")
+  cmd_str = Toml.obj_str(tbl, "cmd")
+
+  kind = case dana_path
+    Some(p):
+      DanaAsset(
+        file: p.trim,
+        allow_export: Toml.obj_str_list(tbl, "allow_export"),
+        dialect: (Toml.obj_str(tbl, "dialect") or "postgres").trim
+      )
+    None:
+      case sql_path
+        Some(sp):
+          SqlAsset(
+            file: sp.trim,
+            dialect: (Toml.obj_str(tbl, "dialect") or "sqlite").trim,
+            db: (Toml.obj_str(tbl, "db") or "primary").trim
+          )
+        None:
+          case keel_tool
+            Some(kt):
+              KeelAsset(tool: kt.trim, args: Toml.obj_str_list(tbl, "args"))
+            None:
+              case cmd_str
+                Some(cs): CommandAsset(cmd: cs.trim)
+                None:
+                  return Error(
+                    ValidationError(
+                      reason: "asset '#{key}' must specify one of: dana, sql, keel, or cmd"
+                    )
+                  )
+              end
+          end
+      end
+  end
+
+  sched = Toml.obj_str(tbl, "schedule")
+  case sched
+    Some(expr):
+      _parsed_cron = try Cron.parse(expr).map_error(
+        fn(e) ValidationError(reason: "asset '#{key}' schedule error: #{e}") end
+      )
+    None: Unit
+  end
+
+  mat = try parse_materialization(key, tbl)
+
+  var checks = []
+  for chk_m in Toml.obj_table_list(tbl, "checks")
+    cname = (Toml.obj_str(chk_m, "name") or "check").trim
+    ckind = (Toml.obj_str(chk_m, "kind") or "cmd").trim
+    ccmd = Toml.obj_str(chk_m, "cmd")
+    cblock = Toml.obj_bool(chk_m, "blocking") or true
+    checks = checks.append(AssetCheckSpec(name: cname, kind: ckind, cmd: ccmd, blocking: cblock))
+  end
+
+  guards = GuardrailSpec(
+    min_rows: Toml.obj_int(tbl, "min_rows"),
+    max_row_drop_pct: Toml.obj_int(tbl, "max_row_drop_pct"),
+    max_null_pct: Toml.obj_int(tbl, "max_null_pct"),
+    max_duration_ms: Toml.obj_int(tbl, "max_duration_ms")
+  )
+
+  timeout_sec = case Toml.obj_int(tbl, "timeout_sec")
+    Some(s): s
+    None:
+      case Toml.obj_str(tbl, "timeout")
+        Some(ts): parse_duration_sec(ts) or 1800
+        None: 1800
+      end
+  end
+
+  Ok(
+    AssetDef(
+      key: key,
+      group: (Toml.obj_str(tbl, "group") or "default").trim,
+      description: (Toml.obj_str(tbl, "description") or "").trim,
+      owner: (Toml.obj_str(tbl, "owner") or "").trim,
+      kind: kind,
+      deps: Toml.obj_str_list(tbl, "deps"),
+      partitions: Toml.obj_str(tbl, "partitions"),
+      schedule: sched,
+      materialization: mat,
+      target_table: Toml.obj_str(tbl, "target_table"),
+      db: Toml.obj_str(tbl, "db"),
+      checks: checks,
+      guards: guards,
+      artifacts: Toml.obj_str_list(tbl, "artifacts"),
+      retries: Toml.obj_int(tbl, "retries") or 0,
+      retry_backoff_sec: Toml.obj_int(tbl, "retry_backoff_sec") or 10,
+      timeout_sec: timeout_sec,
+      concurrency_key: Toml.obj_str(tbl, "concurrency_key"),
+      tags: Toml.obj_str_list(tbl, "tags"),
+      raw_toml_sig: Json.Object(tbl).to_text
+    )
+  )
+end
+
+fn parse_env_profile(
+  name: Text,
+  tbl: Map(Text, Json),
+  host_env: Env
+) : (EnvProfile, List(Text))
+  var secret_vars = []
+  var dbs = {}
+  for (dk, dv) in Toml.obj_str_map(tbl, "db").entries
+    (expanded, vars) = expand_env_vars(dv, host_env)
+    dbs = dbs.set(dk, expanded)
+    secret_vars = secret_vars.concat(vars)
+  end
+  var evs = {}
+  for (ek, ev) in Toml.obj_str_map(tbl, "vars").entries
+    (expanded, vars) = expand_env_vars(ev, host_env)
+    evs = evs.set(ek, expanded)
+    secret_vars = secret_vars.concat(vars)
+  end
+  hook_opt = case Toml.obj_str(tbl, "alert_webhook")
+    Some(h):
+      (eh, hvars) = expand_env_vars(h, host_env)
+      secret_vars = secret_vars.concat(hvars)
+      if eh.trim.empty?: None else: Some(eh.trim)
+    None: None
+  end
+  prof = EnvProfile(
+    name: name,
+    wrapper: Toml.obj_str_list(tbl, "wrapper"),
+    db_bindings: dbs,
+    env_vars: evs,
+    alert_webhook: hook_opt,
+    virtual_env: (Toml.obj_str(tbl, "virtual_env") or "prod").trim,
+    auth_mode: (Toml.obj_str(tbl, "auth") or "off").trim
+  )
+  (prof, secret_vars.unique)
+end
+
+fn parse_sensors(doc: Map(Text, Json)) : List(SensorDef)
+  var out = []
+  for (sname, sval) in Toml.obj_table(doc, "sensor").entries
+    case sval
+      Json.Object(stbl):
+        raw_t = case Toml.obj_str(stbl, "path")
+          Some(p): p
+          None: Toml.obj_str(stbl, "target") or ""
+        end
+        out = out.append(
+          SensorDef(
+            name: sname,
+            kind: (Toml.obj_str(stbl, "kind") or "file_drop").trim,
+            target_assets: Toml.obj_str_list(stbl, "targets"),
+            target: raw_t.trim,
+            interval_sec: Toml.obj_int(stbl, "interval_sec") or 15,
+            enabled: Toml.obj_bool(stbl, "enabled") or true
+          )
+        )
+      Json.Null | Json.Boolean(_) | Json.Number(_) | Json.String(_) | Json.Array(_): Unit
+    end
+  end
+  out.sort_by(fn(s) s.name end)
+end
+
+fn expand_include_paths(rf: ReadFiles, base_dir: Text, patterns: List(Text)) : List(Text)
+  var resolved = []
+  for pat in patterns
+    p = pat.trim
+    if p.ends_with?("/*.toml")
+      sub_rel = p.drop_suffix("/*.toml") or ""
+      folder = if base_dir.empty? or base_dir == ".": sub_rel else: "#{base_dir}/#{sub_rel}"
+      case rf.list(if folder.empty?: "." else: folder)
+        Ok(names):
+          for nm in names.sort
+            if nm.ends_with?(".toml")
+              full = if folder.empty?: nm else: "#{folder}/#{nm}"
+              resolved = resolved.append(full)
+            end
+          end
+        Error(_): Unit
+      end
+    else if not p.empty?
+      full = if base_dir.empty? or base_dir == ".": p else: "#{base_dir}/#{p}"
+      resolved = resolved.append(full)
+    end
+  end
+  resolved.unique
+end
+
+fn parent_dir(path: Text) : Text
+  segs = path.split("/")
+  if segs.size <= 1: "." else: segs.take(segs.size - 1).join("/")
+end
+
+## Parses a single TOML string directly (primarily for unit tests and in-memory manifests).
+fn parse_manifest_text(src: Text, host_env: Env) : Result(Manifest, ConfigError)
+  doc = try Toml.parse(src).map_error(fn(e) TomlSyntaxError(path: "danaflow.toml", error: e) end)
+  proj_tbl = Toml.obj_table(doc, "project")
+  proj = ProjectConfig(
+    name: (Toml.obj_str(proj_tbl, "name") or "danaflow-project").trim,
+    policy: Toml.obj_str(proj_tbl, "policy"),
+    schema_lock: Toml.obj_str(proj_tbl, "schema_lock"),
+    default_env: (Toml.obj_str(proj_tbl, "default_env") or "local").trim,
+    include: Toml.obj_str_list(proj_tbl, "include"),
+    secret_env_vars: Toml.obj_str_list(proj_tbl, "secret_env_vars"),
+    dana_bin: (Toml.obj_str(proj_tbl, "dana_bin") or "dana").trim,
+    max_parallel: Toml.obj_int(proj_tbl, "max_parallel") or 4
+  )
+
+  var envs = {}
+  var discovered = proj.secret_env_vars
+  for (ek, ev) in Toml.obj_table(doc, "env").entries
+    case ev
+      Json.Object(etbl):
+        (ep, sv) = parse_env_profile(ek, etbl, host_env)
+        envs = envs.set(ek, ep)
+        discovered = discovered.concat(sv)
+      Json.Null | Json.Boolean(_) | Json.Number(_) | Json.String(_) | Json.Array(_): Unit
+    end
+  end
+
+  var parts = {}
+  for (pk, pv) in Toml.obj_table(doc, "partitions").entries
+    case pv
+      Json.Object(ptbl):
+        pdef = try parse_partition_def(pk, ptbl)
+        parts = parts.set(pk, pdef)
+      Json.Null | Json.Boolean(_) | Json.Number(_) | Json.String(_) | Json.Array(_): Unit
+    end
+  end
+
+  var assets = []
+  for (ak, av) in Toml.obj_table(doc, "asset").entries
+    case av
+      Json.Object(atbl):
+        adef = try parse_asset(ak, atbl)
+        case adef.partitions
+          Some(pname):
+            if not parts.has?(pname)
+              return Error(
+                ValidationError(reason: "asset '#{ak}' references undefined partition '#{pname}'")
+              )
+            end
+          None: Unit
+        end
+        assets = assets.append(adef)
+      Json.Null | Json.Boolean(_) | Json.Number(_) | Json.String(_) | Json.Array(_): Unit
+    end
+  end
+
+  Ok(
+    Manifest(
+      root_path: "danaflow.toml",
+      project: proj,
+      envs: envs,
+      partitions: parts,
+      assets: assets.sort_by(fn(a) a.key end),
+      sensors: parse_sensors(doc),
+      discovered_secret_vars: discovered.unique
+    )
+  )
+end
+
+## Loads `toml_path` plus all `project.include` asset fragments via confined `ReadFiles`.
+fn load_manifest(rf: ReadFiles, toml_path: Text, host_env: Env) : Result(Manifest, ConfigError)
+  raw = try rf.read_text(toml_path).map_error(
+    fn(e) FileReadError(path: toml_path, reason: "#{e}") end
+  )
+  base_doc = try Toml.parse(raw).map_error(fn(e) TomlSyntaxError(path: toml_path, error: e) end)
+  proj_tbl = Toml.obj_table(base_doc, "project")
+  includes = Toml.obj_str_list(proj_tbl, "include")
+  inc_files = expand_include_paths(rf, parent_dir(toml_path), includes)
+
+  var combined_src = raw
+  for inc in inc_files
+    frag = try rf.read_text(inc).map_error(fn(e) FileReadError(path: inc, reason: "#{e}") end)
+    # Validate each include file individually for exact error file:line
+    _check = try Toml.parse(frag).map_error(fn(e) TomlSyntaxError(path: inc, error: e) end)
+    combined_src = "#{combined_src}\n\n#{frag}"
+  end
+  m = try parse_manifest_text(combined_src, host_env)
+  Ok(
+    Manifest(
+      root_path: toml_path,
+      project: m.project,
+      envs: m.envs,
+      partitions: m.partitions,
+      assets: m.assets,
+      sensors: m.sensors,
+      discovered_secret_vars: m.discovered_secret_vars
+    )
+  )
+end
+
+## Returns the selected `EnvProfile`, falling back cleanly to a minimal default profile.
+fn active_env_profile(m: Manifest, env_name: Text) : EnvProfile
+  key = if env_name.trim.empty?: m.project.default_env else: env_name.trim
+  case m.envs.get(key)
+    Some(p): p
+    None:
+      EnvProfile(
+        name: key,
+        wrapper: [],
+        db_bindings: {},
+        env_vars: {},
+        alert_webhook: None,
+        virtual_env: "prod",
+        auth_mode: "off"
+      )
+  end
+end
+
+## Returns CLI `--db Name=URI` bindings for the selected environment profile.
+fn resolve_db_bindings(m: Manifest, env_name: Text) : Map(Text, Text)
+  active_env_profile(m, env_name).db_bindings
+end
+
+## Returns command wrapper arguments (e.g. `["fnox", "exec", "--"]`) for `env_name`.
+fn resolve_wrapper(m: Manifest, env_name: Text) : List(Text)
+  active_env_profile(m, env_name).wrapper
+end
+
+fn sanitize_key(raw: Text) : Text
+  var out = []
+  for ch in raw.trim.ascii_lowercase.chars
+    if ch.ascii_letter? or ch.ascii_digit? or ch == '_'
+      out = out.append(ch.to_text)
+    else if ch == '-' or ch == '.' or ch == ' '
+      out = out.append("_")
+    end
+  end
+  res = out.join("")
+  if res.empty?: "asset" else: res
+end
+
+## Converts an existing `runkeel.toml` manifest into a starter `danaflow.toml`.
+fn import_runkeel_toml(src: Text) : Result(Text, ConfigError)
+  doc = try Toml.parse(src).map_error(fn(e) TomlSyntaxError(path: "runkeel.toml", error: e) end)
+  var lines = [
+    "[project]",
+    "name = \"imported-runkeel-project\"",
+    "default_env = \"local\"",
+    "max_parallel = 4",
+    ""
+  ]
+  step_map = Toml.obj_table(doc, "step")
+  steps_map = if step_map.empty?: Toml.obj_table(doc, "tasks") else: step_map
+  for (sk, sv) in steps_map.entries
+    case sv
+      Json.Object(tbl):
+        key = sanitize_key(sk)
+        cmd_raw = case Toml.obj_str(tbl, "cmd")
+          Some(c): c
+          None: Toml.obj_str(tbl, "command") or "echo #{sk}"
+        end
+        cmd = cmd_raw.trim
+        deps = Toml.obj_str_list(tbl, "deps").concat(Toml.obj_str_list(tbl, "depends_on"))
+          .map(sanitize_key)
+          .unique
+        deps_lit = deps.map(fn(d) "\"#{d}\"" end).join(", ")
+        lines = lines.append("[asset.#{key}]")
+        lines = lines.append("group = \"imported\"")
+        lines = lines.append("cmd = #{Json.String(cmd).to_text}")
+        if not deps.empty?
+          lines = lines.append("deps = [#{deps_lit}]")
+        end
+        lines = lines.append("")
+      Json.Null | Json.Boolean(_) | Json.Number(_) | Json.String(_) | Json.Array(_): Unit
+    end
+  end
+  Ok(lines.join("\n"))
+end
+
+## Converts a dbt `manifest.json` string into a starter `danaflow.toml`.
+fn import_dbt_manifest(manifest_json: Text) : Result(Text, ConfigError)
+  parsed = try Json.parse(manifest_json).map_error(
+    fn(e) ValidationError(reason: "invalid dbt manifest.json: #{e}") end
+  )
+  nodes_map = case parsed.get("nodes") or Json.Null
+    Json.Object(m): m
+    Json.Null | Json.Boolean(_) | Json.Number(_) | Json.String(_) | Json.Array(_):
+      return Error(ValidationError(reason: "dbt manifest.json missing 'nodes' object"))
+  end
+  var lines = [
+    "[project]",
+    "name = \"imported-dbt-project\"",
+    "default_env = \"local\"",
+    "max_parallel = 4",
+    ""
+  ]
+  for (_nid, nval) in nodes_map.entries
+    rtype = nval.text_at("resource_type") or ""
+    if rtype == "model" or rtype == "snapshot"
+      name = sanitize_key(nval.text_at("name") or "model")
+      orig_path = nval.text_at("original_file_path") or "models/#{name}.sql"
+      mat_raw = nval.text_at("config.materialized") or "view"
+      mat = if mat_raw == "table" or mat_raw == "view": mat_raw else: "table"
+      var dep_keys = []
+      for dnode in nval.list_at("depends_on.nodes") or []
+        case dnode
+          Json.String(ds):
+            last_seg = ds.split(".").last or ""
+            if not last_seg.empty?
+              dep_keys = dep_keys.append(sanitize_key(last_seg))
+            end
+          Json.Null | Json.Boolean(_) | Json.Number(_) | Json.Array(_) | Json.Object(_): Unit
+        end
+      end
+      deps_lit = dep_keys.unique.map(fn(d) "\"#{d}\"" end).join(", ")
+      lines = lines.append("[asset.#{name}]")
+      lines = lines.append("group = #{Json.String(rtype).to_text}")
+      lines = lines.append("sql = #{Json.String(orig_path).to_text}")
+      lines = lines.append("materialization = #{Json.String(mat).to_text}")
+      if not dep_keys.empty?
+        lines = lines.append("deps = [#{deps_lit}]")
+      end
+      lines = lines.append("checks = [{ name = \"sqlkeel_check\", kind = \"sqlkeel\", blocking = true }]")
+      lines = lines.append("")
+    end
+  end
+  Ok(lines.join("\n"))
+end
+
+## Scans confined `.dana` and `.sql` files in `rf` to scaffold a starter `danaflow.toml`.
+fn scan_project_toml(rf: ReadFiles, project_name: Text) : Text
+  pname = if project_name.trim.empty?: "danaflow-app" else: project_name.trim
+  var lines = [
+    "[project]",
+    "name = #{Json.String(pname).to_text}",
+    "default_env = \"local\"",
+    "max_parallel = 4"
+  ]
+  if rf.exists?("dana/dana.policy")
+    lines = lines.append("policy = \"dana/dana.policy\"")
+  end
+  lines = lines.concat(["", "[env.local]", "virtual_env = \"prod\"", "auth = \"off\"", ""])
+  case rf.walk(".")
+    Ok(entries):
+      for ent in entries
+        if ent.kind == File
+          if ent.name.ends_with?(".dana")
+            base = (ent.name.split("/").last or ent.name).drop_suffix(".dana") or "dana_asset"
+            key = sanitize_key(base)
+            lines = lines.concat([
+              "[asset.#{key}]",
+              "group = \"dana\"",
+              "dana = #{Json.String(ent.name).to_text}",
+              "checks = [{ name = \"dana_tests\", kind = \"dana_test\", blocking = true }]",
+              ""
+            ])
+          else if ent.name.ends_with?(".sql")
+            base = (ent.name.split("/").last or ent.name).drop_suffix(".sql") or "sql_asset"
+            key = sanitize_key(base)
+            lines = lines.concat([
+              "[asset.#{key}]",
+              "group = \"sql\"",
+              "sql = #{Json.String(ent.name).to_text}",
+              "materialization = \"view\"",
+              "checks = [{ name = \"sqlkeel_check\", kind = \"sqlkeel\", blocking = true }]",
+              ""
+            ])
+          end
+        end
+      end
+    Error(_): Unit
+  end
+  lines.join("\n")
+end
+
+test "load_manifest handles includes, env expansion, runkeel/dbt import, and scan"
+  files = Files.in_memory({
+    "danaflow.toml": """
+      [project]
+      name = "wts-lake"
+      include = ["assets/*.toml"]
+      secret_env_vars = ["DATABASE_URL"]
+
+      [env.local]
+      wrapper = ["fnox", "exec", "--"]
+      db = { WtsLake = "$DATABASE_URL" }
+      alert_webhook = "${SLACK_WEBHOOK}"
+      """,
+    "assets/retention.toml": """
+      [partitions.term]
+      kind = "static"
+      values = ["2025FA", "2026SP", "2026FA"]
+
+      [asset.retention_panel]
+      group = "ml"
+      dana = "dana/retention_ml_panel.dana"
+      partitions = "term"
+      schedule = "0 3 * * *"
+      min_rows = 50
+      """
+  })
+  host_env = Env.of({
+    "DATABASE_URL": "postgresql://ro:pass123@localhost:5432/wts",
+    "SLACK_WEBHOOK": "https://hooks.slack.com/services/T/B/X"
+  })
+  m = case load_manifest(files.read_only, "danaflow.toml", host_env)
+    Ok(v): v
+    Error(_): stop "manifest"
+  end
+  assert m.project.name == "wts-lake"
+  assert m.assets.size == 1
+  assert resolve_wrapper(m, "local") == ["fnox", "exec", "--"]
+  assert resolve_db_bindings(m, "local").get("WtsLake") ==
+    Some("postgresql://ro:pass123@localhost:5432/wts")
+  assert m.discovered_secret_vars.contains?("SLACK_WEBHOOK")
+
+  rk = """
+    [step.fetch]
+    cmd = "fetchkeel fetch"
+
+    [step.load]
+    cmd = "loadkeel load"
+    deps = ["fetch"]
+    """
+  conv = case import_runkeel_toml(rk)
+    Ok(v): v
+    Error(_): stop "runkeel"
+  end
+  assert conv.contains?("[asset.fetch]")
+  assert conv.contains?("deps = [\"fetch\"]")
+
+  dbt = "{\"nodes\":{\"model.pkg.stg_users\":{\"resource_type\":\"model\",\"name\":\"stg_users\",\"original_file_path\":\"models/stg_users.sql\",\"config\":{\"materialized\":\"table\"},\"depends_on\":{\"nodes\":[\"source.pkg.raw_users\"]}}}}"
+  dconv = case import_dbt_manifest(dbt)
+    Ok(v): v
+    Error(_): stop "dbt"
+  end
+  assert dconv.contains?("[asset.stg_users]")
+  assert dconv.contains?("materialization = \"table\"")
+end
