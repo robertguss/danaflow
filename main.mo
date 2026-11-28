@@ -188,7 +188,7 @@ fn main(
         console.error("doctor manifest error: #{Config.config_err_text(ce)}")
         2
       Ok(m):
-        rep = Executor.doctor_report(files.read_only, cmd, m)
+        rep = Executor.doctor_report(files.read_only, cmd, net, env, m)
         console.print(rep.pretty)
         if rep.bool_at("ok") == Some(true): 0 else: 1
     end
@@ -435,7 +435,7 @@ fn main(
   end
 
   if sub == "seed-sync"
-    c = case Runner.load_and_sync(files, cmd, clock, env, true, "boot")
+    c = case Runner.load_and_sync(files, cmd, net, clock, env, true, "boot")
       Ok((_, _, synced, _)):
         console.print("{\"synced_assets\":#{synced.size}}")
         0

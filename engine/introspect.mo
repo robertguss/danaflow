@@ -11,9 +11,12 @@ parse_dana_explain,
 parse_sqlkeel_lineage,
 introspect_asset,
 build_lineage_graph,
+graph_from_cached_columns,
 column_blast_radius
 
 use Command
+use Engine.Proc
+use Http
 use Json
 use Manifest.Config{AssetDef, AssetKind, Manifest}
 
@@ -351,6 +354,8 @@ end
 fn introspect_asset(
   rf: ReadFiles,
   cmd: Command,
+  net: Network,
+  env: Env,
   m: Manifest,
   asset: AssetDef,
   upstream_cols: Map(Text, Map(Text, List(Text)))
@@ -368,7 +373,7 @@ fn introspect_asset(
         None: Unit
       end
       chk_args = chk_args.append(path)
-      (policy_ok, diags) = case Command.run(cmd, m.project.dana_bin, chk_args, 20.seconds)
+      (policy_ok, diags) = case Proc.run_proc(cmd, net, env, [], m.project.dana_bin, chk_args, 20)
         Ok(out): parse_dana_check_diags(out.stdout, out.stderr, out.status)
         Error(e): (false, ["dana check failed to run: #{e}"])
       end
@@ -379,7 +384,7 @@ fn introspect_asset(
         None: Unit
       end
       exp_args = exp_args.append(path)
-      explain_txt = case Command.run(cmd, m.project.dana_bin, exp_args, 20.seconds)
+      explain_txt = case Proc.run_proc(cmd, net, env, [], m.project.dana_bin, exp_args, 20)
         Ok(out):
           if out.status == 0: out.stdout else: "#{out.stdout}\n#{out.stderr}".trim
         Error(_): ""
@@ -422,20 +427,26 @@ fn introspect_asset(
         column_edges: edges
       )
     SqlAsset(file: path, dialect: dialect, db: _):
-      (chk_ok, chk_diags) = case Command.run(
+      (chk_ok, chk_diags) = case Proc.run_proc(
         cmd,
+        net,
+        env,
+        [],
         "sqlkeel",
         ["check", "--format", "json", "--dialect", dialect, path],
-        15.seconds
+        15
       )
         Ok(out): parse_sqlkeel_check(out.stdout, out.status)
         Error(_): (true, [])
       end
-      lin_out = case Command.run(
+      lin_out = case Proc.run_proc(
         cmd,
+        net,
+        env,
+        [],
         "sqlkeel",
         ["lineage", "--format", "json", "--dialect", dialect, path],
-        15.seconds
+        15
       )
         Ok(out): if out.status == 0: out.stdout else: "{}"
         Error(_): "{}"
@@ -493,6 +504,8 @@ end
 fn build_lineage_graph(
   rf: ReadFiles,
   cmd: Command,
+  net: Network,
+  env: Env,
   m: Manifest,
   topo_order: List(Text)
 ) : (Map(Text, AssetIntrospection), ColumnLineageGraph)
@@ -506,7 +519,7 @@ fn build_lineage_graph(
     case by_key.get(k)
       None: Unit
       Some(asset):
-        rep = introspect_asset(rf, cmd, m, asset, tag_lookup)
+        rep = introspect_asset(rf, cmd, net, env, m, asset, tag_lookup)
         reports = reports.set(k, rep)
         assets_cols = assets_cols.set(k, rep.columns)
         all_edges = all_edges.concat(rep.column_edges)
@@ -518,6 +531,52 @@ fn build_lineage_graph(
     end
   end
   (reports, ColumnLineageGraph(edges: all_edges, assets_columns: assets_cols))
+end
+
+## Reconstructs a `ColumnLineageGraph` directly from cached `AssetRecord` tuples
+## `(key, deps, columns_json)` without parsing `.dana` files or spawning subprocesses.
+fn graph_from_cached_columns(entries: List((Text, List(Text), Text))) : ColumnLineageGraph
+  var assets_cols = {}
+  var tag_lookup = {}
+
+  for (akey, _deps, cols_json) in entries
+    cols = case Json.decode[List(ColumnMeta)](cols_json.bytes)
+      Ok(cs): cs
+      Error(_): []
+    end
+    assets_cols = assets_cols.set(akey, cols)
+    var cmap = {}
+    for c in cols
+      cmap = cmap.set(c.name, c.tags)
+    end
+    tag_lookup = tag_lookup.set(akey, cmap)
+  end
+
+  var all_edges = []
+  for (akey, deps, _cols_json) in entries
+    cols = assets_cols.get(akey) or []
+    for col in cols
+      for dep in deps
+        dep_map = tag_lookup.get(dep) or {}
+        case dep_map.get(col.name)
+          Some(utags):
+            all_edges = all_edges.append(
+              ColumnEdge(
+                from_asset: dep,
+                from_column: col.name,
+                to_asset: akey,
+                to_column: col.name,
+                tags: col.tags.concat(utags).unique.sort,
+                via: "cached_schema"
+              )
+            )
+          None: Unit
+        end
+      end
+    end
+  end
+
+  ColumnLineageGraph(edges: all_edges, assets_columns: assets_cols)
 end
 
 ## Computes upstream & downstream column blast radius for `(asset, column)`.
@@ -629,7 +688,14 @@ test "introspects Dana schema + explain tags and SQLKeel column lineage into a q
       (Command.spec("sqlkeel", ["lineage", "--format", "json", "--dialect", "sqlite", "stg.sql"]), Command.ok_output(lin_json))
     ])
   )
-  (reps, graph) = build_lineage_graph(files.read_only, cmd, m, ["raw_cohort", "stg_enroll"])
+  (reps, graph) = build_lineage_graph(
+    files.read_only,
+    cmd,
+    Network.fake(Http.replies([])),
+    Env.of({}),
+    m,
+    ["raw_cohort", "stg_enroll"]
+  )
   assert (reps.get("raw_cohort") or stop "raw").policy_ok
   br = column_blast_radius(graph, "raw_cohort", "gpa")
   assert br.downstream.size == 1

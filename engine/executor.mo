@@ -4,7 +4,8 @@ module Engine.Executor
 expose StepExecSummary(..),
 parse_meta_observations,
 execute_step,
-doctor_report
+doctor_report,
+doctor_report_from_cached
 
 use Command
 use Engine.Alerts
@@ -12,6 +13,7 @@ use Engine.Anomaly
 use Engine.Dag
 use Engine.Diff
 use Engine.Introspect
+use Engine.Proc
 use Engine.Scrub
 use Engine.Venv
 use Json
@@ -24,7 +26,7 @@ use Manifest.Config{
   resolve_wrapper
 }
 use Store.ControlPlane
-use Store.Schema{CheckRecord, RunRecord, StepRunRecord, check_key}
+use Store.Schema{AssetRecord, CheckRecord, RunRecord, StepRunRecord, check_key}
 
 struct StepExecSummary
   run_rec: RunRecord
@@ -154,19 +156,14 @@ end
 
 fn run_wrapped_command(
   cmd: Command,
+  net: Network,
+  env: Env,
   wrapper: List(Text),
   program: Text,
   args: List(Text),
   timeout_sec: Int
-) : Result(Command.Output, Command.CommandError)
-  safe_to = if timeout_sec <= 0: 1800 else: timeout_sec
-  if wrapper.empty?
-    Command.run(cmd, program, args, safe_to.seconds)
-  else
-    wprog = wrapper.first or program
-    wargs = wrapper.drop(1).append(program).concat(args)
-    Command.run(cmd, wprog, wargs, safe_to.seconds)
-  end
+) : Result(Proc.ProcOutput, Text)
+  Proc.run_proc(cmd, net, env, wrapper, program, args, timeout_sec)
 end
 
 fn parse_last_int_line(txt: Text) : Option(Int)
@@ -179,6 +176,8 @@ end
 
 fn run_attached_checks(
   cmd: Command,
+  net: Network,
+  env: Env,
   m: Manifest,
   asset: AssetDef,
   wrapper: List(Text),
@@ -201,12 +200,14 @@ fn run_attached_checks(
         None: Unit
       end
       targs = targs.append(src_file)
-      run_wrapped_command(cmd, wrapper, m.project.dana_bin, targs, 120)
+      run_wrapped_command(cmd, net, env, wrapper, m.project.dana_bin, targs, 120)
     else if chk.kind == "sqlkeel"
       case asset.kind
         SqlAsset(file: f, dialect: dialect, db: _):
           run_wrapped_command(
             cmd,
+            net,
+            env,
             wrapper,
             "sqlkeel",
             ["check", "--format", "json", "--dialect", dialect, f],
@@ -214,11 +215,11 @@ fn run_attached_checks(
           )
         DanaAsset(file: f, allow_export: _, dialect: _) | KeelAsset(tool: f, args: _) | CommandAsset(
           cmd: f
-        ): run_wrapped_command(cmd, wrapper, "sqlkeel", ["check", "--format", "json", f], 60)
+        ): run_wrapped_command(cmd, net, env, wrapper, "sqlkeel", ["check", "--format", "json", f], 60)
       end
     else
       raw_cmd = (chk.cmd or "true").trim
-      run_wrapped_command(cmd, wrapper, "sh", ["-c", raw_cmd], 120)
+      run_wrapped_command(cmd, net, env, wrapper, "sh", ["-c", raw_cmd], 120)
     end
 
     (passed, code, raw_summary) = case res
@@ -316,7 +317,7 @@ fn execute_step(
         if step_rec.partition_key is Some(pv)
           args = args.concat(["--", "--partition", pv])
         end
-        case run_wrapped_command(cmd, wrapper, m.project.dana_bin, args, asset.timeout_sec)
+        case run_wrapped_command(cmd, net, env, wrapper, m.project.dana_bin, args, asset.timeout_sec)
           Ok(out):
             exit_code = out.status
             exec_ok = out.status == 0
@@ -365,11 +366,13 @@ fn execute_step(
           sql_res = case sqlite_file_from_uri(uri)
             Some(sq_path):
               batch = Venv.build_sqlite_runner_sql(stmts, phys)
-              run_wrapped_command(cmd, wrapper, "sqlite3", [sq_path, batch], asset.timeout_sec)
+              run_wrapped_command(cmd, net, env, wrapper, "sqlite3", [sq_path, batch], asset.timeout_sec)
             None:
               pg_batch = stmts.concat(["SELECT COUNT(*) FROM #{phys};"]).join("\n")
               run_wrapped_command(
                 cmd,
+                net,
+                env,
                 wrapper,
                 "psql",
                 ["-v", "ON_ERROR_STOP=1", "-t", "-A", uri, "-c", pg_batch],
@@ -401,7 +404,7 @@ fn execute_step(
 
       KeelAsset(tool: tool, args: kargs):
         full_args = if kargs.contains?("--format"): kargs else: kargs.concat(["--format", "json"])
-        case run_wrapped_command(cmd, wrapper, tool, full_args, asset.timeout_sec)
+        case run_wrapped_command(cmd, net, env, wrapper, tool, full_args, asset.timeout_sec)
           Ok(out):
             exit_code = out.status
             exec_ok = out.status == 0
@@ -426,7 +429,7 @@ fn execute_step(
             "export DANAFLOW_META_FILE=#{meta_file}"
           ].join("; ")
           full_sh = "#{exports}; #{cmd_str}"
-          case run_wrapped_command(cmd, wrapper, "sh", ["-c", full_sh], asset.timeout_sec)
+          case run_wrapped_command(cmd, net, env, wrapper, "sh", ["-c", full_sh], asset.timeout_sec)
             Ok(out):
               exit_code = out.status
               exec_ok = out.status == 0
@@ -459,7 +462,7 @@ fn execute_step(
   dur_ms = if dur_ms_raw < 1: 1 else: dur_ms_raw
 
   (checks_ok, check_recs) = if exec_ok
-    run_attached_checks(cmd, m, asset, wrapper, run_rec.id, finish_t.to_text, secrets)
+    run_attached_checks(cmd, net, env, m, asset, wrapper, run_rec.id, finish_t.to_text, secrets)
   else
     (false, [])
   end
@@ -556,13 +559,13 @@ end
 
 ## Runs static pre-flight diagnostics (`danaflow doctor`): TOML validation, DAG cycles,
 ## `dana check --policy`, `sqlkeel check`, and required binary health.
-fn doctor_report(rf: ReadFiles, cmd: Command, m: Manifest) : Json
+fn doctor_report(rf: ReadFiles, cmd: Command, net: Network, env: Env, m: Manifest) : Json
   dag_res = Dag.plan_execution(rf, m, {}, [], None, false)
   (dag_ok, dag_errs, topo) = case dag_res
     Ok(p): (true, [], p.topo_order)
     Error(de): (false, [Dag.dag_err_text(de)], m.assets.map(fn(a) a.key end))
   end
-  (intrs, _graph) = Introspect.build_lineage_graph(rf, cmd, m, topo)
+  (intrs, _graph) = Introspect.build_lineage_graph(rf, cmd, net, env, m, topo)
   var issues = dag_errs
   var asset_health = []
   for a in m.assets
@@ -583,6 +586,55 @@ fn doctor_report(rf: ReadFiles, cmd: Command, m: Manifest) : Json
           })
         )
       None: Unit
+    end
+  end
+  Json.Object({
+    "ok": Json.Boolean(dag_ok and issues.empty?),
+    "project": Json.String(m.project.name),
+    "asset_count": Json.int(m.assets.size),
+    "issues": issues.to_json,
+    "assets": Json.Array(asset_health)
+  })
+end
+
+## Synthesizes the doctor report JSON from cached MoDB `AssetRecord`s + live `Dag.plan_execution`
+## without spawning subprocesses for HTTP/MCP dashboard renders.
+fn doctor_report_from_cached(rf: ReadFiles, m: Manifest, stored: List(AssetRecord)) : Json
+  dag_res = Dag.plan_execution(rf, m, {}, [], None, false)
+  (dag_ok, dag_errs) = case dag_res
+    Ok(_p): (true, [])
+    Error(de): (false, [Dag.dag_err_text(de)])
+  end
+  by_key = stored.map(fn(a) (a.key, a) end).to_map
+  var issues = dag_errs
+  var asset_health = []
+  for a in m.assets
+    case by_key.get(a.key)
+      Some(rec):
+        if not rec.policy_ok
+          for d in rec.diagnostics
+            issues = issues.append("#{a.key}: #{d}")
+          end
+        end
+        asset_health = asset_health.append(
+          Json.Object({
+            "asset": Json.String(a.key),
+            "kind": Json.String(Config.asset_kind_tag(a.kind)),
+            "policy_ok": Json.Boolean(rec.policy_ok),
+            "privacy_tags": rec.privacy_tags.to_json,
+            "diagnostics": rec.diagnostics.to_json
+          })
+        )
+      None:
+        asset_health = asset_health.append(
+          Json.Object({
+            "asset": Json.String(a.key),
+            "kind": Json.String(Config.asset_kind_tag(a.kind)),
+            "policy_ok": Json.Boolean(true),
+            "privacy_tags": a.tags.to_json,
+            "diagnostics": Json.Array([])
+          })
+        )
     end
   end
   Json.Object({

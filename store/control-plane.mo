@@ -2,7 +2,12 @@
 ## observations/checks/partition matrix, Render crash recovery, Speculative Stage Worlds,
 ## cryptographic `_modb_audit` Run Proof Receipts, and BM25+ search.
 module Store.ControlPlane
-expose list_assets,
+expose AssetGraphSnapshot(..),
+AssetDetailSnapshot(..),
+RunsTimelineSnapshot(..),
+SchedulesSnapshot(..),
+GovernanceSnapshot(..),
+list_assets,
 get_asset,
 last_state_map,
 list_runs,
@@ -20,6 +25,11 @@ list_worlds,
 get_world_meta,
 audit_history,
 verify_ledger,
+read_asset_graph_snapshot,
+read_asset_detail_snapshot,
+read_runs_timeline_snapshot,
+read_schedules_snapshot,
+read_governance_snapshot,
 build_proof_receipt,
 search_control_plane,
 find_user_by_email,
@@ -49,6 +59,7 @@ use Engine.Introspect{AssetIntrospection}
 use Engine.Venv{EnvBinding}
 use Json
 use Manifest.Config{AssetDef, Manifest, asset_kind_tag, materialization_tag}
+use Modb{Store}
 use Modb.Fts
 use Modb.Grants
 use Modb.Ledger
@@ -118,6 +129,145 @@ fn map_grant(e: Grants.GrantError) : StoreError
   Schema.StoreGrantFailure(e)
 end
 
+struct AssetGraphSnapshot
+  last_state: Map(Text, (Text, Text, Bool))
+  assets: List(AssetRecord)
+  virtual_envs: List(VirtualEnvSnapshot)
+  runs: List(RunRecord)
+  worlds: List(StageWorldMeta)
+end
+
+struct AssetDetailSnapshot
+  last_state: Map(Text, (Text, Text, Bool))
+  assets: List(AssetRecord)
+  observations: List(ObservationRecord)
+  checks: List(CheckRecord)
+  partitions: List(PartitionStateRecord)
+  recent_steps: List(StepRunRecord)
+end
+
+struct RunsTimelineSnapshot
+  runs: List(RunRecord)
+  selected_run: Option(RunRecord)
+  steps: List(StepRunRecord)
+  checks: List(CheckRecord)
+  worlds: List(StageWorldMeta)
+  virtual_envs: List(VirtualEnvSnapshot)
+end
+
+struct SchedulesSnapshot
+  schedules: List(ScheduleRuntimeRecord)
+  alerts: List(AlertReceipt)
+end
+
+struct GovernanceSnapshot
+  ledger_verified: Bool
+  ledger_tip_hash: Text
+  ledger_entries: Int
+  assets: List(AssetRecord)
+  virtual_envs: List(VirtualEnvSnapshot)
+  audit_feed: List(AuditItem)
+end
+
+fn cap_explain_text(raw: Text) : Text
+  bounded_lines = raw.lines.take(40).join("\n")
+  Text.from_chars(bounded_lines.chars.take(2000))
+end
+
+fn compute_last_state_map(assets: List(AssetRecord), checks: List(CheckRecord)) : Map(
+  Text,
+  (Text, Text, Bool)
+)
+  var run_ok = {}
+  for c in checks
+    rk = "#{c.run_id}::#{c.asset_key}"
+    prev = run_ok.get(rk) or true
+    if c.blocking and not c.passed
+      run_ok = run_ok.set(rk, false)
+    else
+      run_ok = run_ok.set(rk, prev)
+    end
+  end
+  var out = {}
+  for a in assets
+    case a.last_run_id
+      Some(rid):
+        ok? = run_ok.get("#{rid}::#{a.key}") or true
+        out = out.set(a.key, (a.code_hash, a.plan_fingerprint, ok?))
+      None: Unit
+    end
+  end
+  out
+end
+
+fn hydrate_worlds(st: Store) : Result(List(StageWorldMeta), StoreError)
+  pairs = try Table.all(st, worlds_meta_table()).map_error(map_table)
+  var out = []
+  for p in pairs
+    wm = p.1
+    live_st = case World.get_world(st, wm.world_id)
+      Ok(Some(wr)): world_status_text(wr.status)
+      Ok(None) | Error(_): wm.status
+    end
+    out = out.append(
+      StageWorldMeta(
+        world_id: wm.world_id,
+        label: wm.label,
+        env_name: wm.env_name,
+        run_id: wm.run_id,
+        status: live_st,
+        proposal_summary: wm.proposal_summary,
+        diff_json: wm.diff_json,
+        bindings_json: wm.bindings_json,
+        created_by: wm.created_by,
+        created_at: wm.created_at
+      )
+    )
+  end
+  Ok(out.sort_by_desc(fn(w) w.created_at end))
+end
+
+fn asset_record_unchanged?(a: AssetRecord, b: AssetRecord) : Bool
+  a.key == b.key and
+    a.group == b.group and
+    a.description == b.description and
+    a.owner == b.owner and
+    a.kind_tag == b.kind_tag and
+    a.source_path == b.source_path and
+    a.deps == b.deps and
+    a.partitions == b.partitions and
+    a.schedule == b.schedule and
+    a.materialization == b.materialization and
+    a.target_table == b.target_table and
+    a.code_hash == b.code_hash and
+    a.plan_fingerprint == b.plan_fingerprint and
+    a.fp8 == b.fp8 and
+    a.staleness == b.staleness and
+    a.staleness_reason == b.staleness_reason and
+    a.policy_ok == b.policy_ok and
+    a.diagnostics == b.diagnostics and
+    a.columns_json == b.columns_json and
+    a.privacy_tags == b.privacy_tags and
+    a.k_anonymity_cleared == b.k_anonymity_cleared and
+    a.pushdown_summary == b.pushdown_summary and
+    a.explain_text == b.explain_text and
+    a.last_run_id == b.last_run_id and
+    a.last_materialized_at == b.last_materialized_at
+end
+
+fn schedule_record_unchanged?(a: ScheduleRuntimeRecord, b: ScheduleRuntimeRecord) : Bool
+  a.key == b.key and
+    a.kind == b.kind and
+    a.name == b.name and
+    a.enabled == b.enabled and
+    a.expr_or_kind == b.expr_or_kind and
+    a.target_assets == b.target_assets and
+    a.last_fired_at == b.last_fired_at and
+    a.next_fire_at == b.next_fire_at and
+    a.watermark == b.watermark and
+    a.last_status == b.last_status
+end
+
 fn world_status_text(st: World.WorldStatus) : Text
   case st
     World.Open: "open"
@@ -176,29 +326,7 @@ fn last_state_map(rf: ReadFiles, path: Text) : Result(Map(Text, (Text, Text, Boo
       st = Ledger.store(db)
       asset_pairs = try Table.all(st, assets_table()).map_error(map_table)
       chk_pairs = try Table.all(st, check_results_table()).map_error(map_table)
-      var run_ok = {}
-      for cp in chk_pairs
-        c = cp.1
-        rk = "#{c.run_id}::#{c.asset_key}"
-        prev = run_ok.get(rk) or true
-        if c.blocking and not c.passed
-          run_ok = run_ok.set(rk, false)
-        else
-          run_ok = run_ok.set(rk, prev)
-        end
-      end
-
-      var out = {}
-      for ap in asset_pairs
-        a = ap.1
-        case a.last_run_id
-          Some(rid):
-            ok? = run_ok.get("#{rid}::#{a.key}") or true
-            out = out.set(a.key, (a.code_hash, a.plan_fingerprint, ok?))
-          None: Unit
-        end
-      end
-      Ok(out)
+      Ok(compute_last_state_map(asset_pairs.map(fn(p) p.1 end), chk_pairs.map(fn(p) p.1 end)))
     end
   )
 end
@@ -414,40 +542,13 @@ end
 ## Lists speculative stage worlds newest first with live status from `Modb.World` (`ReadFiles`-only).
 fn list_worlds(rf: ReadFiles, path: Text) : Result(List(StageWorldMeta), StoreError)
   return Ok([]) if not rf.exists?(path)
-  rows = try Ledger.read_locked(
+  Ledger.read_locked(
     rf,
     path,
     ledger_schema(),
     map_ledger,
-    fn(db)
-      st = Ledger.store(db)
-      pairs = try Table.all(st, worlds_meta_table()).map_error(map_table)
-      var out = []
-      for p in pairs
-        wm = p.1
-        live_st = case World.get_world(st, wm.world_id)
-          Ok(Some(wr)): world_status_text(wr.status)
-          Ok(None) | Error(_): wm.status
-        end
-        out = out.append(
-          StageWorldMeta(
-            world_id: wm.world_id,
-            label: wm.label,
-            env_name: wm.env_name,
-            run_id: wm.run_id,
-            status: live_st,
-            proposal_summary: wm.proposal_summary,
-            diff_json: wm.diff_json,
-            bindings_json: wm.bindings_json,
-            created_by: wm.created_by,
-            created_at: wm.created_at
-          )
-        )
-      end
-      Ok(out)
-    end
+    fn(db) hydrate_worlds(Ledger.store(db)) end
   )
-  Ok(rows.sort_by_desc(fn(w) w.created_at end))
 end
 
 ## Loads one `StageWorldMeta` (`ReadFiles`-only).
@@ -505,14 +606,328 @@ fn verify_ledger(rf: ReadFiles, path: Text) : Result(Ledger.FullReport, StoreErr
   )
 end
 
+## Single-pass snapshot for `GET /` Asset Graph (`ReadFiles`-only).
+fn read_asset_graph_snapshot(
+  rf: ReadFiles,
+  path: Text,
+  run_limit: Int
+) : Result(AssetGraphSnapshot, StoreError)
+  if not rf.exists?(path)
+    return Ok(AssetGraphSnapshot(last_state: {}, assets: [], virtual_envs: [], runs: [], worlds: []))
+  end
+  safe_lim = if run_limit <= 0: 15 else: run_limit
+  Ledger.read_locked(
+    rf,
+    path,
+    ledger_schema(),
+    map_ledger,
+    fn(db)
+      st = Ledger.store(db)
+      asset_pairs = try Table.all(st, assets_table()).map_error(map_table)
+      assets = asset_pairs.map(fn(p) p.1 end).sort_by(fn(a) a.key end)
+      chk_pairs = try Table.all(st, check_results_table()).map_error(map_table)
+      last_state = compute_last_state_map(assets, chk_pairs.map(fn(p) p.1 end))
+      venv_pairs = try Table.all(st, virtual_envs_table()).map_error(map_table)
+      virtual_envs = venv_pairs.map(fn(p) p.1 end).sort_by_desc(fn(v) (v.env_name, v.version) end)
+      run_pairs = try Table.all(st, runs_table()).map_error(map_table)
+      runs = run_pairs.map(fn(p) p.1 end).sort_by_desc(fn(r) r.seq end).take(safe_lim)
+      worlds = try hydrate_worlds(st)
+      Ok(
+        AssetGraphSnapshot(
+          last_state: last_state,
+          assets: assets,
+          virtual_envs: virtual_envs,
+          runs: runs,
+          worlds: worlds
+        )
+      )
+    end
+  )
+end
+
+## Single-pass snapshot for `GET /assets/:key` Asset Inspector (`ReadFiles`-only).
+fn read_asset_detail_snapshot(
+  rf: ReadFiles,
+  path: Text,
+  key: Text
+) : Result(AssetDetailSnapshot, StoreError)
+  if not rf.exists?(path)
+    return Ok(
+      AssetDetailSnapshot(
+        last_state: {},
+        assets: [],
+        observations: [],
+        checks: [],
+        partitions: [],
+        recent_steps: []
+      )
+    )
+  end
+  Ledger.read_locked(
+    rf,
+    path,
+    ledger_schema(),
+    map_ledger,
+    fn(db)
+      st = Ledger.store(db)
+      asset_pairs = try Table.all(st, assets_table()).map_error(map_table)
+      assets = asset_pairs.map(fn(p) p.1 end).sort_by(fn(a) a.key end)
+      chk_pairs = try Table.all(st, check_results_table()).map_error(map_table)
+      all_chks = chk_pairs.map(fn(p) p.1 end)
+      last_state = compute_last_state_map(assets, all_chks)
+      checks = all_chks.filter(fn(c) c.asset_key == key end).sort_by_desc(fn(c) c.recorded_at end).take(
+        20
+      )
+      obs_pairs = try Table.scan(
+        st,
+        observations_table(),
+        Some("#{key}::"),
+        Some("#{key}:;"),
+        0
+      ).map_error(map_table)
+      observations = obs_pairs.map(fn(p) p.1 end).filter(fn(o) o.asset_key == key end).sort_by_desc(
+        fn(o) o.seq end
+      ).take(30)
+      part_pairs = try Table.scan(
+        st,
+        partitions_table(),
+        Some("#{key}::"),
+        Some("#{key}:;"),
+        0
+      ).map_error(map_table)
+      partitions = part_pairs.map(fn(p) p.1 end).filter(fn(pr) pr.asset_key == key end).sort_by(
+        fn(pr) pr.partition_key end
+      )
+      run_pairs = try Table.all(st, runs_table()).map_error(map_table)
+      recent_runs = run_pairs.map(fn(p) p.1 end).sort_by_desc(fn(r) r.seq end).take(15)
+      var recent_steps = []
+      for r in recent_runs
+        spairs = try Table.scan(
+          st,
+          step_runs_table(),
+          Some("#{r.id}::"),
+          Some("#{r.id}:;"),
+          0
+        ).map_error(map_table)
+        rsteps = spairs.map(fn(p) p.1 end).filter(
+          fn(s) s.run_id == r.id and s.asset_key == key end
+        ).sort_by(fn(s) (s.wave_index, s.asset_key) end)
+        recent_steps = recent_steps.concat(rsteps)
+      end
+      Ok(
+        AssetDetailSnapshot(
+          last_state: last_state,
+          assets: assets,
+          observations: observations,
+          checks: checks,
+          partitions: partitions,
+          recent_steps: recent_steps
+        )
+      )
+    end
+  )
+end
+
+## Single-pass snapshot for `GET /runs` Timeline (`ReadFiles`-only).
+fn read_runs_timeline_snapshot(
+  rf: ReadFiles,
+  path: Text,
+  run_id: Option(Text),
+  limit: Int
+) : Result(RunsTimelineSnapshot, StoreError)
+  if not rf.exists?(path)
+    return Ok(
+      RunsTimelineSnapshot(
+        runs: [],
+        selected_run: None,
+        steps: [],
+        checks: [],
+        worlds: [],
+        virtual_envs: []
+      )
+    )
+  end
+  safe_lim = if limit <= 0: 50 else: limit
+  Ledger.read_locked(
+    rf,
+    path,
+    ledger_schema(),
+    map_ledger,
+    fn(db)
+      st = Ledger.store(db)
+      run_pairs = try Table.all(st, runs_table()).map_error(map_table)
+      runs = run_pairs.map(fn(p) p.1 end).sort_by_desc(fn(r) r.seq end).take(safe_lim)
+      sel = case run_id
+        Some(rid) if not rid.trim.empty?: runs.find(fn(r) r.id == rid.trim end)
+        Some(_) | None: runs.first
+      end
+      steps = case sel
+        Some(r):
+          spairs = try Table.scan(
+            st,
+            step_runs_table(),
+            Some("#{r.id}::"),
+            Some("#{r.id}:;"),
+            0
+          ).map_error(map_table)
+          spairs.map(fn(p) p.1 end).filter(fn(s) s.run_id == r.id end).sort_by(
+            fn(s) (s.wave_index, s.asset_key) end
+          )
+        None: []
+      end
+      checks = case sel
+        Some(r):
+          cpairs = try Table.scan(
+            st,
+            check_results_table(),
+            Some("#{r.id}::"),
+            Some("#{r.id}:;"),
+            0
+          ).map_error(map_table)
+          cpairs.map(fn(p) p.1 end).sort_by(fn(c) (c.asset_key, c.check_name) end)
+        None: []
+      end
+      worlds = try hydrate_worlds(st)
+      venv_pairs = try Table.all(st, virtual_envs_table()).map_error(map_table)
+      virtual_envs = venv_pairs.map(fn(p) p.1 end).sort_by_desc(fn(v) (v.env_name, v.version) end)
+      Ok(
+        RunsTimelineSnapshot(
+          runs: runs,
+          selected_run: sel,
+          steps: steps,
+          checks: checks,
+          worlds: worlds,
+          virtual_envs: virtual_envs
+        )
+      )
+    end
+  )
+end
+
+## Single-pass snapshot for `GET /schedules` (`ReadFiles`-only).
+fn read_schedules_snapshot(
+  rf: ReadFiles,
+  path: Text,
+  alert_limit: Int
+) : Result(SchedulesSnapshot, StoreError)
+  return Ok(SchedulesSnapshot(schedules: [], alerts: [])) if not rf.exists?(path)
+  safe_lim = if alert_limit <= 0: 50 else: alert_limit
+  Ledger.read_locked(
+    rf,
+    path,
+    ledger_schema(),
+    map_ledger,
+    fn(db)
+      st = Ledger.store(db)
+      sched_pairs = try Table.all(st, schedules_table()).map_error(map_table)
+      schedules = sched_pairs.map(fn(p) p.1 end).sort_by(fn(s) s.key end)
+      alert_pairs = try Table.all(st, alerts_table()).map_error(map_table)
+      alerts = alert_pairs.map(fn(p) p.1 end).sort_by_desc(fn(a) a.sent_at end).take(safe_lim)
+      Ok(SchedulesSnapshot(schedules: schedules, alerts: alerts))
+    end
+  )
+end
+
+## Single-pass snapshot for `GET /governance` (`ReadFiles`-only).
+fn read_governance_snapshot(
+  rf: ReadFiles,
+  path: Text,
+  audit_limit: Int
+) : Result(GovernanceSnapshot, StoreError)
+  if not rf.exists?(path)
+    return Ok(
+      GovernanceSnapshot(
+        ledger_verified: false,
+        ledger_tip_hash: "",
+        ledger_entries: 0,
+        assets: [],
+        virtual_envs: [],
+        audit_feed: []
+      )
+    )
+  end
+  safe_lim = if audit_limit <= 0: 50 else: audit_limit
+  Ledger.read_locked(
+    rf,
+    path,
+    ledger_schema(),
+    map_ledger,
+    fn(db)
+      (led_ok, tip, cnt) = case Ledger.verify_all(db)
+        Ok(rep): (true, rep.audit.last_hash, rep.audit.entry_count)
+        Error(_): (false, "", 0)
+      end
+      st = Ledger.store(db)
+      asset_pairs = try Table.all(st, assets_table()).map_error(map_table)
+      assets = asset_pairs.map(fn(p) p.1 end).sort_by(fn(a) a.key end)
+      venv_pairs = try Table.all(st, virtual_envs_table()).map_error(map_table)
+      virtual_envs = venv_pairs.map(fn(p) p.1 end).sort_by_desc(fn(v) (v.env_name, v.version) end)
+      entries = try Ledger.audit_tail(db, safe_lim).map_error(map_ledger)
+      audit_feed = entries.reverse.map(
+        fn(ev)
+          AuditItem(
+            seq: ev.seq,
+            principal: ev.principal,
+            action: ev.action,
+            reason: ev.reason,
+            summary: ev.summary,
+            at: ev.at.to_text
+          )
+        end
+      )
+      Ok(
+        GovernanceSnapshot(
+          ledger_verified: led_ok,
+          ledger_tip_hash: tip,
+          ledger_entries: cnt,
+          assets: assets,
+          virtual_envs: virtual_envs,
+          audit_feed: audit_feed
+        )
+      )
+    end
+  )
+end
+
 ## Builds a tamper-evident JSON Run Proof Receipt verifying the audit chain & asset provenance.
 fn build_proof_receipt(rf: ReadFiles, path: Text, run_id: Text) : Result(Json, StoreError)
-  rep = try verify_ledger(rf, path)
-  run_rec = try (try get_run(rf, path, run_id)).or_fail(Schema.RecordNotFound(kind: "run", id: run_id))
-  steps = try list_step_runs(rf, path, run_id)
-  checks = try list_checks_for_run(rf, path, run_id)
-  all_assets = try list_assets(rf, path)
-  asset_map = all_assets.map(fn(a) (a.key, a) end).to_map
+  return Error(Schema.StoreBadInput(reason: "ledger database has not been initialized yet")) if not rf.exists?(
+    path
+  )
+  (rep, run_rec, steps, checks, asset_pairs) = try Ledger.read_locked(
+    rf,
+    path,
+    ledger_schema(),
+    map_ledger,
+    fn(db)
+      rep = try Ledger.verify_all(db).map_error(map_ledger)
+      st = Ledger.store(db)
+      run_rec = try (try Table.get(st, runs_table(), run_id).map_error(map_table)).or_fail(
+        Schema.RecordNotFound(kind: "run", id: run_id)
+      )
+      spairs = try Table.scan(
+        st,
+        step_runs_table(),
+        Some("#{run_id}::"),
+        Some("#{run_id}:;"),
+        0
+      ).map_error(map_table)
+      steps = spairs.map(fn(p) p.1 end).filter(fn(s) s.run_id == run_id end).sort_by(
+        fn(s) (s.wave_index, s.asset_key) end
+      )
+      cpairs = try Table.scan(
+        st,
+        check_results_table(),
+        Some("#{run_id}::"),
+        Some("#{run_id}:;"),
+        0
+      ).map_error(map_table)
+      checks = cpairs.map(fn(p) p.1 end).sort_by(fn(c) (c.asset_key, c.check_name) end)
+      apairs = try Table.all(st, assets_table()).map_error(map_table)
+      Ok((rep, run_rec, steps, checks, apairs))
+    end
+  )
+  asset_map = asset_pairs.to_map
 
   var step_proofs = []
   for s in steps
@@ -694,6 +1109,246 @@ fn sync_manifest(
       existing_scheds = try Table.all(st, stbl).map_error(map_table)
       sched_map = existing_scheds.to_map
 
+      var changed_assets = []
+      var changed_scheds = []
+      var all_out_recs = []
+
+      for a in m.assets
+        prev_opt = existing_map.get(a.key)
+        pnode_opt = plan.nodes.get(a.key)
+        intr_opt = introspections.get(a.key)
+        fp = case pnode_opt
+          Some(pn): pn.plan_fingerprint
+          None: ""
+        end
+        fp8 = case pnode_opt
+          Some(pn): pn.fp8
+          None: "pending"
+        end
+        ch = case pnode_opt
+          Some(pn): pn.code_hash
+          None: ""
+        end
+        stale = case pnode_opt
+          Some(pn): staleness_text(pn.staleness)
+          None: "never_materialized"
+        end
+        stale_why = case pnode_opt
+          Some(pn): pn.reason
+          None: "not planned"
+        end
+        rec = AssetRecord(
+          key: a.key,
+          group: a.group,
+          description: a.description,
+          owner: a.owner,
+          kind_tag: asset_kind_tag(a.kind),
+          source_path: asset_source_path(a),
+          deps: a.deps,
+          partitions: a.partitions,
+          schedule: a.schedule,
+          materialization: materialization_tag(a.materialization),
+          target_table: a.target_table,
+          code_hash: ch,
+          plan_fingerprint: fp,
+          fp8: fp8,
+          staleness: stale,
+          staleness_reason: stale_why,
+          policy_ok: case intr_opt
+            Some(i): i.policy_ok
+            None:
+              case prev_opt
+                Some(po): po.policy_ok
+                None: true
+              end
+          end,
+          diagnostics: case intr_opt
+            Some(i): i.diagnostics
+            None:
+              case prev_opt
+                Some(po): po.diagnostics
+                None: []
+              end
+          end,
+          columns_json: case intr_opt
+            Some(i): i.columns.to_json.to_text
+            None:
+              case prev_opt
+                Some(po): po.columns_json
+                None: "[]"
+              end
+          end,
+          privacy_tags: case intr_opt
+            Some(i): i.privacy_tags
+            None:
+              case prev_opt
+                Some(po): po.privacy_tags
+                None: a.tags
+              end
+          end,
+          k_anonymity_cleared: case intr_opt
+            Some(i): i.k_anonymity_cleared
+            None:
+              case prev_opt
+                Some(po): po.k_anonymity_cleared
+                None: true
+              end
+          end,
+          pushdown_summary: case intr_opt
+            Some(i): i.pushdown_summary
+            None:
+              case prev_opt
+                Some(po): po.pushdown_summary
+                None: asset_kind_tag(a.kind)
+              end
+          end,
+          explain_text: case intr_opt
+            Some(i): cap_explain_text(i.explain_text)
+            None:
+              case prev_opt
+                Some(po): po.explain_text
+                None: ""
+              end
+          end,
+          last_run_id: case prev_opt
+            Some(po): po.last_run_id
+            None: None
+          end,
+          last_materialized_at: case prev_opt
+            Some(po): po.last_materialized_at
+            None: None
+          end,
+          updated_at: now_iso
+        )
+        keep_rec = case prev_opt
+          Some(po):
+            if asset_record_unchanged?(po, rec)
+              po
+            else
+              changed_assets = changed_assets.append(rec)
+              rec
+            end
+          None:
+            changed_assets = changed_assets.append(rec)
+            rec
+        end
+        all_out_recs = all_out_recs.append(keep_rec)
+
+        case a.schedule
+          Some(cron_expr):
+            skey = schedule_key("cron", a.key)
+            prev_s = sched_map.get(skey)
+            next_t = case prev_s
+              Some(ps):
+                if ps.expr_or_kind == cron_expr
+                  case ps.next_fire_at
+                    Some(_): ps.next_fire_at
+                    None:
+                      case Cron.parse(cron_expr)
+                        Ok(cspec):
+                          case Cron.next_fire_after(cspec, now)
+                            Some(t): Some(t.to_text)
+                            None: None
+                          end
+                        Error(_): None
+                      end
+                  end
+                else
+                  case Cron.parse(cron_expr)
+                    Ok(cspec):
+                      case Cron.next_fire_after(cspec, now)
+                        Some(t): Some(t.to_text)
+                        None: None
+                      end
+                    Error(_): None
+                  end
+                end
+              None:
+                case Cron.parse(cron_expr)
+                  Ok(cspec):
+                    case Cron.next_fire_after(cspec, now)
+                      Some(t): Some(t.to_text)
+                      None: None
+                    end
+                  Error(_): None
+                end
+            end
+            srec = ScheduleRuntimeRecord(
+              key: skey,
+              kind: "cron",
+              name: a.key,
+              enabled: case prev_s
+                Some(ps): ps.enabled
+                None: true
+              end,
+              expr_or_kind: cron_expr,
+              target_assets: [a.key],
+              last_fired_at: case prev_s
+                Some(ps): ps.last_fired_at
+                None: None
+              end,
+              next_fire_at: next_t,
+              watermark: case prev_s
+                Some(ps): ps.watermark
+                None: None
+              end,
+              last_status: case prev_s
+                Some(ps): ps.last_status
+                None: "idle"
+              end
+            )
+            sched_changed? = case prev_s
+              Some(ps): not schedule_record_unchanged?(ps, srec)
+              None: true
+            end
+            if sched_changed?
+              changed_scheds = changed_scheds.append(srec)
+            end
+          None: Unit
+        end
+      end
+
+      for sens in m.sensors
+        skey = schedule_key("sensor", sens.name)
+        prev_s = sched_map.get(skey)
+        srec = ScheduleRuntimeRecord(
+          key: skey,
+          kind: "sensor",
+          name: sens.name,
+          enabled: case prev_s
+            Some(ps): ps.enabled
+            None: sens.enabled
+          end,
+          expr_or_kind: sens.kind,
+          target_assets: sens.target_assets,
+          last_fired_at: case prev_s
+            Some(ps): ps.last_fired_at
+            None: None
+          end,
+          next_fire_at: None,
+          watermark: case prev_s
+            Some(ps): ps.watermark
+            None: None
+          end,
+          last_status: case prev_s
+            Some(ps): ps.last_status
+            None: "watching"
+          end
+        )
+        sched_changed? = case prev_s
+          Some(ps): not schedule_record_unchanged?(ps, srec)
+          None: true
+        end
+        if sched_changed?
+          changed_scheds = changed_scheds.append(srec)
+        end
+      end
+
+      sorted_out = all_out_recs.sort_by(fn(a) a.key end)
+      if changed_assets.empty? and changed_scheds.empty?
+        return Ok(sorted_out)
+      end
+
       meta = Ledger.WriteMeta(
         principal: principal,
         action: "manifest.sync",
@@ -702,175 +1357,28 @@ fn sync_manifest(
       )
       payload = Json.Object({
         "project": Json.String(m.project.name),
-        "asset_count": Json.int(m.assets.size)
+        "asset_count": Json.int(m.assets.size),
+        "changed_assets": Json.int(changed_assets.size),
+        "changed_schedules": Json.int(changed_scheds.size)
       })
       (_db2, saved) = try Ledger.transact(
         db,
         meta,
-        "sync manifest '#{m.project.name}' (#{m.assets.size} assets)",
+        "sync manifest '#{m.project.name}' (#{changed_assets.size} asset(s), #{changed_scheds.size} schedule(s))",
         payload,
         map_ledger,
         fn(tx)
           var cur = tx
-          var out_recs = []
-          for a in m.assets
-            prev_opt = existing_map.get(a.key)
-            pnode_opt = plan.nodes.get(a.key)
-            intr_opt = introspections.get(a.key)
-            fp = case pnode_opt
-              Some(pn): pn.plan_fingerprint
-              None: ""
-            end
-            fp8 = case pnode_opt
-              Some(pn): pn.fp8
-              None: "pending"
-            end
-            ch = case pnode_opt
-              Some(pn): pn.code_hash
-              None: ""
-            end
-            stale = case pnode_opt
-              Some(pn): staleness_text(pn.staleness)
-              None: "never_materialized"
-            end
-            stale_why = case pnode_opt
-              Some(pn): pn.reason
-              None: "not planned"
-            end
-            rec = AssetRecord(
-              key: a.key,
-              group: a.group,
-              description: a.description,
-              owner: a.owner,
-              kind_tag: asset_kind_tag(a.kind),
-              source_path: asset_source_path(a),
-              deps: a.deps,
-              partitions: a.partitions,
-              schedule: a.schedule,
-              materialization: materialization_tag(a.materialization),
-              target_table: a.target_table,
-              code_hash: ch,
-              plan_fingerprint: fp,
-              fp8: fp8,
-              staleness: stale,
-              staleness_reason: stale_why,
-              policy_ok: case intr_opt
-                Some(i): i.policy_ok
-                None: true
-              end,
-              diagnostics: case intr_opt
-                Some(i): i.diagnostics
-                None: []
-              end,
-              columns_json: case intr_opt
-                Some(i): i.columns.to_json.to_text
-                None: "[]"
-              end,
-              privacy_tags: case intr_opt
-                Some(i): i.privacy_tags
-                None: a.tags
-              end,
-              k_anonymity_cleared: case intr_opt
-                Some(i): i.k_anonymity_cleared
-                None: true
-              end,
-              pushdown_summary: case intr_opt
-                Some(i): i.pushdown_summary
-                None: asset_kind_tag(a.kind)
-              end,
-              explain_text: case intr_opt
-                Some(i): i.explain_text
-                None: ""
-              end,
-              last_run_id: case prev_opt
-                Some(po): po.last_run_id
-                None: None
-              end,
-              last_materialized_at: case prev_opt
-                Some(po): po.last_materialized_at
-                None: None
-              end,
-              updated_at: now_iso
-            )
-            cur = try Table.put(cur, atbl, a.key, rec).map_error(map_table)
+          for rec in changed_assets
+            cur = try Table.put(cur, atbl, rec.key, rec).map_error(map_table)
             cur = try Search.tx_upsert_doc(cur, fts_idx, None, asset_fts_doc(rec)).map_error(
               map_search
             )
-            out_recs = out_recs.append(rec)
-
-            # Sync asset cron schedule if declared
-            case a.schedule
-              Some(cron_expr):
-                skey = schedule_key("cron", a.key)
-                prev_s = sched_map.get(skey)
-                next_t = case Cron.parse(cron_expr)
-                  Ok(cspec):
-                    case Cron.next_fire_after(cspec, now)
-                      Some(t): Some(t.to_text)
-                      None: None
-                    end
-                  Error(_): None
-                end
-                srec = ScheduleRuntimeRecord(
-                  key: skey,
-                  kind: "cron",
-                  name: a.key,
-                  enabled: case prev_s
-                    Some(ps): ps.enabled
-                    None: true
-                  end,
-                  expr_or_kind: cron_expr,
-                  target_assets: [a.key],
-                  last_fired_at: case prev_s
-                    Some(ps): ps.last_fired_at
-                    None: None
-                  end,
-                  next_fire_at: next_t,
-                  watermark: case prev_s
-                    Some(ps): ps.watermark
-                    None: None
-                  end,
-                  last_status: case prev_s
-                    Some(ps): ps.last_status
-                    None: "idle"
-                  end
-                )
-                cur = try Table.put(cur, stbl, skey, srec).map_error(map_table)
-              None: Unit
-            end
           end
-
-          # Sync sensors
-          for sens in m.sensors
-            skey = schedule_key("sensor", sens.name)
-            prev_s = sched_map.get(skey)
-            srec = ScheduleRuntimeRecord(
-              key: skey,
-              kind: "sensor",
-              name: sens.name,
-              enabled: case prev_s
-                Some(ps): ps.enabled
-                None: sens.enabled
-              end,
-              expr_or_kind: sens.kind,
-              target_assets: sens.target_assets,
-              last_fired_at: case prev_s
-                Some(ps): ps.last_fired_at
-                None: None
-              end,
-              next_fire_at: None,
-              watermark: case prev_s
-                Some(ps): ps.watermark
-                None: None
-              end,
-              last_status: case prev_s
-                Some(ps): ps.last_status
-                None: "watching"
-              end
-            )
-            cur = try Table.put(cur, stbl, skey, srec).map_error(map_table)
+          for srec in changed_scheds
+            cur = try Table.put(cur, stbl, srec.key, srec).map_error(map_table)
           end
-          Ok((cur, out_recs))
+          Ok((cur, sorted_out))
         end
       )
       Ok(saved)
@@ -2275,4 +2783,104 @@ test "ControlPlane sync, wave claim/complete, crash recovery, Virtual Env rollba
   assert proof.bool_at("ledger_verified") == Some(true)
   hits = must_ok_cp(search_control_plane(files.read_only, dbp, "raw", 10))
   assert not hits.empty?
+end
+
+test "ControlPlane sync_manifest is idempotent, preserves cached introspection, and snapshots match"
+  files = Files.in_memory({"sql/stg.sql": "SELECT id FROM raw;"})
+  clk1 = Clock.fixed(Time.parse("2026-11-28T20:00:00Z") or stop "clock1")
+  clk2 = Clock.fixed(Time.parse("2026-11-28T20:01:00Z") or stop "clock2")
+  rng = SecureRandom.seeded(77)
+  dbp = ".danaflow/test_idem.modb"
+  case files.make_folder(".danaflow")
+    Ok(_): Unit
+    Error(_): stop "mkdir"
+  end
+
+  m = case Config.parse_manifest_text(
+    """
+    [project]
+    name = "cp-idem"
+
+    [asset.raw]
+    cmd = "echo raw"
+    schedule = "0 2 * * *"
+
+    [asset.stg]
+    sql = "sql/stg.sql"
+    deps = ["raw"]
+    """,
+    Env.of({})
+  )
+    Ok(v): v
+    Error(_): stop "manifest"
+  end
+
+  plan = case Dag.plan_execution(files.read_only, m, {}, [], None, false)
+    Ok(p): p
+    Error(_): stop "plan"
+  end
+
+  var expl_lines = []
+  var ln = 1
+  while ln <= 55
+    expl_lines = expl_lines.append("LINE #{ln}: SELECT id FROM raw;")
+    ln += 1
+  end
+  long_explain = expl_lines.join("\n")
+  intr_map = {
+    "stg": AssetIntrospection(
+      asset_key: "stg",
+      policy_ok: true,
+      diagnostics: [],
+      columns: [
+        Introspect.ColumnMeta(
+          name: "student_person_id",
+          ty: "Text",
+          tags: ["pii", "ferpa"],
+          schema_name: "stg"
+        )
+      ],
+      privacy_tags: ["pii", "ferpa"],
+      k_anonymity_cleared: true,
+      pushdown_summary: "sql",
+      explain_text: long_explain,
+      column_edges: []
+    )
+  }
+
+  synced1 = must_ok_cp(sync_manifest(files, dbp, clk1, m, plan, intr_map, "boot"))
+  stg1 = synced1.find(fn(a) a.key == "stg" end) or stop "stg1"
+  assert stg1.columns_json.contains?("student_person_id")
+  assert stg1.privacy_tags == ["pii", "ferpa"]
+  assert stg1.explain_text.lines.size <= 40
+
+  rep1 = must_ok_cp(verify_ledger(files.read_only, dbp))
+
+  # Resync at a later clock without introspection must not append ledger entries or wipe cached introspection
+  synced2 = must_ok_cp(sync_manifest(files, dbp, clk2, m, plan, {}, "scheduler"))
+  stg2 = synced2.find(fn(a) a.key == "stg" end) or stop "stg2"
+  assert stg2.columns_json.contains?("student_person_id")
+  assert stg2.privacy_tags == ["pii", "ferpa"]
+  rep2 = must_ok_cp(verify_ledger(files.read_only, dbp))
+  assert rep2.audit.entry_count == rep1.audit.entry_count
+
+  # Single-pass snapshots match stored state
+  (run1, _steps1) = must_ok_cp(
+    queue_run(files, dbp, clk2, rng, m, plan, "manual", "local", "prod", "live", None, None, "ep1", "test")
+  )
+  gsnap = must_ok_cp(read_asset_graph_snapshot(files.read_only, dbp, 15))
+  assert gsnap.assets.size == 2
+  assert gsnap.runs.size == 1
+  dsnap = must_ok_cp(read_asset_detail_snapshot(files.read_only, dbp, "stg"))
+  assert dsnap.assets.size == 2
+  assert dsnap.recent_steps.size == 1
+  rsnap = must_ok_cp(read_runs_timeline_snapshot(files.read_only, dbp, Some(run1.id), 40))
+  assert rsnap.selected_run.map(fn(r) r.id end) == Some(run1.id)
+  assert rsnap.steps.size == 2
+  ssnap = must_ok_cp(read_schedules_snapshot(files.read_only, dbp, 30))
+  assert ssnap.schedules.size == 1
+  govsnap = must_ok_cp(read_governance_snapshot(files.read_only, dbp, 40))
+  assert govsnap.ledger_verified
+  assert govsnap.assets.size == 2
+  assert not govsnap.audit_feed.empty?
 end

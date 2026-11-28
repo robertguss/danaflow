@@ -316,6 +316,7 @@ end
 fn handle_read_resource(
   rf: ReadFiles,
   cmd: Command,
+  net: Network,
   env: Env,
   rpc_id: Mcp.RpcId,
   uri: Text
@@ -331,7 +332,7 @@ fn handle_read_resource(
       [Mcp.ResourceContent(uri: uri, mime_type: "application/toml", text: txt)]
     )
   else if uri == "danaflow://lineage/graph"
-    out_txt = case Runner.build_lineage_payload(rf, cmd, env, None, None)
+    out_txt = case Runner.build_lineage_payload(rf, cmd, net, env, None, None)
       Ok(j): j.pretty
       Error(e): Json.Object({"error": Json.String(e)}).to_text
     end
@@ -390,10 +391,10 @@ fn handle_mcp(
 
   case Mcp.dispatch(req, server_info(), tool_defs(), resource_defs())
     Mcp.Respond(resp): resp
-    Mcp.ReadResource(id: rpc_id, uri: uri): handle_read_resource(rf, cmd, env, rpc_id, uri)
+    Mcp.ReadResource(id: rpc_id, uri: uri): handle_read_resource(rf, cmd, net, env, rpc_id, uri)
     Mcp.CallTool(id: rpc_id, name: name, arguments: args):
       if name == "danaflow_list_assets"
-        _sync = Runner.load_and_sync(files, cmd, clock, env, false, "mcp")
+        _sync = Runner.load_and_sync(files, cmd, net, clock, env, false, "mcp")
         case ControlPlane.list_assets(rf, dbp)
           Error(se): Mcp.tool_error(rpc_id, store_err_text(se))
           Ok(all):
@@ -415,7 +416,7 @@ fn handle_mcp(
           Ok(v): v
           Error(e): return Mcp.tool_error(rpc_id, e)
         end
-        _sync = Runner.load_and_sync(files, cmd, clock, env, true, "mcp")
+        _sync = Runner.load_and_sync(files, cmd, net, clock, env, true, "mcp")
         case ControlPlane.get_asset(rf, dbp, ak)
           Error(se): Mcp.tool_error(rpc_id, store_err_text(se))
           Ok(None): Mcp.tool_error(rpc_id, "asset '#{ak}' not found")
@@ -449,6 +450,7 @@ fn handle_mcp(
         case Runner.build_lineage_payload(
           rf,
           cmd,
+          net,
           env,
           args.text_at("asset_key"),
           args.text_at("column")
@@ -516,7 +518,15 @@ fn handle_mcp(
         case Config.load_manifest(rf, Runner.manifest_path(env), env)
           Error(ce): Mcp.tool_error(rpc_id, Config.config_err_text(ce))
           Ok(m):
-            doc = Executor.doctor_report(rf, cmd, m)
+            stored = case ControlPlane.list_assets(rf, dbp)
+              Ok(xs): xs
+              Error(_): []
+            end
+            doc = if not stored.empty?
+              Executor.doctor_report_from_cached(rf, m, stored)
+            else
+              Executor.doctor_report(rf, cmd, net, env, m)
+            end
             Mcp.tool_ok(
               rpc_id,
               "Doctor ok=#{doc.bool_at("ok") == Some(true)}",

@@ -546,6 +546,7 @@ fn show_asset_graph(
   req: Api.Request,
   rf: ReadFiles,
   cmd: Command,
+  net: Network,
   clock: Clock,
   env: Env
 ) : Result(Api.Response, AppError)
@@ -563,16 +564,24 @@ fn show_asset_graph(
   m = try Config.load_manifest(rf, mpath, env).map_error(
     fn(e) AppServerFailed(reason: Config.config_err_text(e)) end
   )
-  prev_state = try ControlPlane.last_state_map(rf, dbp).map_error(map_store)
+  snap = try ControlPlane.read_asset_graph_snapshot(rf, dbp, 15).map_error(map_store)
+  prev_state = snap.last_state
   plan = try Dag.plan_execution(rf, m, prev_state, [], None, false).map_error(
     fn(e) AppBadRequest(reason: Dag.dag_err_text(e)) end
   )
-  (_, graph) = Introspect.build_lineage_graph(rf, cmd, m, plan.topo_order)
-  stored_assets = try ControlPlane.list_assets(rf, dbp).map_error(map_store)
+  stored_assets = snap.assets
+  graph = if not stored_assets.empty?
+    Introspect.graph_from_cached_columns(
+      stored_assets.map(fn(a) (a.key, a.deps, a.columns_json) end)
+    )
+  else
+    (_, g) = Introspect.build_lineage_graph(rf, cmd, net, env, m, plan.topo_order)
+    g
+  end
   assets = if stored_assets.empty?: fallback_assets_ro(rf, m, plan) else: stored_assets
-  active_envs = try ControlPlane.list_virtual_envs(rf, dbp).map_error(map_store)
-  runs = try ControlPlane.list_runs(rf, dbp, 15).map_error(map_store)
-  worlds = try ControlPlane.list_worlds(rf, dbp).map_error(map_store)
+  active_envs = snap.virtual_envs
+  runs = snap.runs
+  worlds = snap.worlds
   open_worlds = worlds.filter(fn(w) w.status == "open" or w.status == "staged" or w.status == "proposed" end)
   prof = Config.active_env_profile(m, env_name)
 
@@ -605,6 +614,7 @@ fn show_asset_detail(
   req: Api.Request,
   rf: ReadFiles,
   cmd: Command,
+  net: Network,
   clock: Clock,
   env: Env,
   key: Text
@@ -621,12 +631,21 @@ fn show_asset_detail(
     fn(e) AppServerFailed(reason: Config.config_err_text(e)) end
   )
   dbp = db_path(env)
-  prev_state = try ControlPlane.last_state_map(rf, dbp).map_error(map_store)
+  snap = try ControlPlane.read_asset_detail_snapshot(rf, dbp, key).map_error(map_store)
+  prev_state = snap.last_state
   plan = try Dag.plan_execution(rf, m, prev_state, [], None, false).map_error(
     fn(e) AppBadRequest(reason: Dag.dag_err_text(e)) end
   )
-  (_, graph) = Introspect.build_lineage_graph(rf, cmd, m, plan.topo_order)
-  asset_rec = case try ControlPlane.get_asset(rf, dbp, key).map_error(map_store)
+  stored_assets = snap.assets
+  graph = if not stored_assets.empty?
+    Introspect.graph_from_cached_columns(
+      stored_assets.map(fn(a) (a.key, a.deps, a.columns_json) end)
+    )
+  else
+    (_, g) = Introspect.build_lineage_graph(rf, cmd, net, env, m, plan.topo_order)
+    g
+  end
+  asset_rec = case stored_assets.find(fn(x) x.key == key end)
     Some(a): a
     None:
       fb = fallback_assets_ro(rf, m, plan).find(fn(x) x.key == key end)
@@ -634,9 +653,9 @@ fn show_asset_detail(
   end
   cols = graph.assets_columns.get(key) or []
   edges = graph.edges.filter(fn(e) e.from_asset == key or e.to_asset == key end)
-  obs = try ControlPlane.list_observations(rf, dbp, key, 30).map_error(map_store)
-  chks = try ControlPlane.list_checks_for_asset(rf, dbp, key, 20).map_error(map_store)
-  parts = try ControlPlane.list_partitions(rf, dbp, key).map_error(map_store)
+  obs = snap.observations
+  chks = snap.checks
+  parts = snap.partitions
 
   def_part_keys = case m.assets.find(fn(a) a.key == key end)
     Some(ad):
@@ -651,19 +670,7 @@ fn show_asset_detail(
     None: []
   end
 
-  runs = try ControlPlane.list_runs(rf, dbp, 15).map_error(map_store)
-  var recent_steps = []
-  for r in runs
-    rsteps = case ControlPlane.list_step_runs(rf, dbp, r.id)
-      Ok(xs): xs
-      Error(_): []
-    end
-    for sr in rsteps
-      if sr.asset_key == key
-        recent_steps = recent_steps.append(sr)
-      end
-    end
-  end
+  recent_steps = snap.recent_steps
 
   fk = flash_key(env)
   (flash, had_f) = Flash.take(req, fk)
@@ -705,21 +712,13 @@ fn show_runs_timeline(
     return Ok(c)
   end
   dbp = db_path(env)
-  runs = try ControlPlane.list_runs(rf, dbp, 40).map_error(map_store)
-  sel = case run_id
-    Some(rid) if not rid.trim.empty?: runs.find(fn(r) r.id == rid.trim end)
-    Some(_) | None: runs.first
-  end
-  steps = case sel
-    Some(r): try ControlPlane.list_step_runs(rf, dbp, r.id).map_error(map_store)
-    None: []
-  end
-  checks = case sel
-    Some(r): try ControlPlane.list_checks_for_run(rf, dbp, r.id).map_error(map_store)
-    None: []
-  end
-  worlds = try ControlPlane.list_worlds(rf, dbp).map_error(map_store)
-  venvs = try ControlPlane.list_virtual_envs(rf, dbp).map_error(map_store)
+  snap = try ControlPlane.read_runs_timeline_snapshot(rf, dbp, run_id, 40).map_error(map_store)
+  runs = snap.runs
+  sel = snap.selected_run
+  steps = snap.steps
+  checks = snap.checks
+  worlds = snap.worlds
+  venvs = snap.virtual_envs
 
   fk = flash_key(env)
   (flash, had_f) = Flash.take(req, fk)
@@ -757,8 +756,9 @@ fn show_schedules_sensors(
     return Ok(c)
   end
   dbp = db_path(env)
-  scheds = try ControlPlane.list_schedules(rf, dbp).map_error(map_store)
-  alerts = try ControlPlane.list_alerts(rf, dbp, 30).map_error(map_store)
+  snap = try ControlPlane.read_schedules_snapshot(rf, dbp, 30).map_error(map_store)
+  scheds = snap.schedules
+  alerts = snap.alerts
   fk = flash_key(env)
   (flash, had_f) = Flash.take(req, fk)
   props = SchedulesProps(schedules: scheds, alerts: alerts)
@@ -777,6 +777,7 @@ fn show_governance_audit(
   req: Api.Request,
   rf: ReadFiles,
   cmd: Command,
+  net: Network,
   clock: Clock,
   env: Env,
   q: Option(Text)
@@ -790,11 +791,12 @@ fn show_governance_audit(
     return Ok(c)
   end
   dbp = db_path(env)
-  (led_ok, tip, cnt) = case ControlPlane.verify_ledger(rf, dbp)
-    Ok(rep): (true, rep.audit.last_hash, rep.audit.entry_count)
-    Error(_): (false, "", 0)
-  end
+  snap = try ControlPlane.read_governance_snapshot(rf, dbp, 40).map_error(map_store)
+  led_ok = snap.ledger_verified
+  tip = snap.ledger_tip_hash
+  cnt = snap.ledger_entries
   man_res = Config.load_manifest(rf, Runner.manifest_path(env), env)
+  stored_assets = snap.assets
   (pol_txt, doc_j) = case man_res
     Ok(m):
       pt = case m.project.policy
@@ -805,11 +807,16 @@ fn show_governance_audit(
           end
         None: "# No project.policy configured in danaflow.toml"
       end
-      (pt, Executor.doctor_report(rf, cmd, m))
+      dj = if not stored_assets.empty?
+        Executor.doctor_report_from_cached(rf, m, stored_assets)
+      else
+        Executor.doctor_report(rf, cmd, net, env, m)
+      end
+      (pt, dj)
     Error(ce): ("# manifest error: #{Config.config_err_text(ce)}", Json.Object({"ok": Json.Boolean(false)}))
   end
-  venvs = try ControlPlane.list_virtual_envs(rf, dbp).map_error(map_store)
-  audit = try ControlPlane.audit_history(rf, dbp, 40).map_error(map_store)
+  venvs = snap.virtual_envs
+  audit = snap.audit_feed
   clean_q = (q or "").trim
   hits = if clean_q.empty?
     []
@@ -855,12 +862,13 @@ fn api_asset_preview(
   req: Api.Request,
   rf: ReadFiles,
   cmd: Command,
+  net: Network,
   clock: Clock,
   env: Env,
   key: Text
 ) : Result(Api.Response, AppError)
   _p = try Guard.authorize_request(req, rf, clock, env).map_error(map_guard)
-  j = try Runner.preview_asset_data(rf, cmd, env, key).map_error(
+  j = try Runner.preview_asset_data(rf, cmd, net, env, key).map_error(
     fn(e) AppNotFound(reason: e) end
   )
   Ok(Api.json_response(200, j))
@@ -871,13 +879,14 @@ fn api_column_lineage(
   req: Api.Request,
   rf: ReadFiles,
   cmd: Command,
+  net: Network,
   clock: Clock,
   env: Env,
   asset_key: Option(Text),
   column: Option(Text)
 ) : Result(Api.Response, AppError)
   _p = try Guard.authorize_request(req, rf, clock, env).map_error(map_guard)
-  j = try Runner.build_lineage_payload(rf, cmd, env, asset_key, column).map_error(
+  j = try Runner.build_lineage_payload(rf, cmd, net, env, asset_key, column).map_error(
     fn(e) AppBadRequest(reason: e) end
   )
   Ok(Api.json_response(200, j))
@@ -909,7 +918,7 @@ fn api_plan(req: Api.Request, rf: ReadFiles, clock: Clock, env: Env) : Result(
 end
 
 ## `GET /api/doctor`
-fn api_doctor(req: Api.Request, rf: ReadFiles, cmd: Command, clock: Clock, env: Env) : Result(
+fn api_doctor(req: Api.Request, rf: ReadFiles, cmd: Command, net: Network, clock: Clock, env: Env) : Result(
   Api.Response,
   AppError
 )
@@ -917,7 +926,13 @@ fn api_doctor(req: Api.Request, rf: ReadFiles, cmd: Command, clock: Clock, env: 
   m = try Config.load_manifest(rf, Runner.manifest_path(env), env).map_error(
     fn(e) AppServerFailed(reason: Config.config_err_text(e)) end
   )
-  Ok(Api.json_response(200, Executor.doctor_report(rf, cmd, m)))
+  stored_assets = try ControlPlane.list_assets(rf, db_path(env)).map_error(map_store)
+  rep = if not stored_assets.empty?
+    Executor.doctor_report_from_cached(rf, m, stored_assets)
+  else
+    Executor.doctor_report(rf, cmd, net, env, m)
+  end
+  Ok(Api.json_response(200, rep))
 end
 
 ## `POST /api/materialize`
@@ -1298,11 +1313,12 @@ fn api_reload_manifest(
   req: Api.Request,
   files: Files,
   cmd: Command,
+  net: Network,
   clock: Clock,
   env: Env
 ) : Result(Api.Response, AppError)
   p = try require_auth_for_mutation(req, files.read_only, clock, env)
-  (_m, _pl, synced, _g) = try Runner.load_and_sync(files, cmd, clock, env, true, p.email).map_error(
+  (_m, _pl, synced, _g) = try Runner.load_and_sync(files, cmd, net, clock, env, true, p.email).map_error(
     fn(e) AppServerFailed(reason: e) end
   )
   Ok(

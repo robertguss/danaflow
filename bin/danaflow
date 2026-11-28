@@ -109,6 +109,74 @@ resolve_manifest_and_dir() {
   RESOLVED_ENV="$env_override"
 }
 
+RUNNER_PID=""
+SERVER_PID=""
+RUNNER_READY=""
+
+cleanup_runner() {
+  if [[ -n "$SERVER_PID" ]]; then
+    kill "$SERVER_PID" 2>/dev/null || true
+    wait "$SERVER_PID" 2>/dev/null || true
+    SERVER_PID=""
+  fi
+  if [[ -n "$RUNNER_PID" ]]; then
+    kill "$RUNNER_PID" 2>/dev/null || true
+    wait "$RUNNER_PID" 2>/dev/null || true
+    RUNNER_PID=""
+  fi
+  if [[ -n "$RUNNER_READY" && -f "$RUNNER_READY" ]]; then
+    rm -f "$RUNNER_READY" 2>/dev/null || true
+    RUNNER_READY=""
+  fi
+}
+
+trap cleanup_runner EXIT INT TERM
+
+start_runner() {
+  local project_dir="$1"
+  if [[ "${DANAFLOW_NO_RUNNER:-0}" == "1" ]]; then
+    return 0
+  fi
+  mkdir -p "$project_dir/.danaflow"
+  for old_ready in "$project_dir/.danaflow"/runner-*.json; do
+    [[ -e "$old_ready" ]] || continue
+    local base_ready old_pid
+    base_ready="$(basename "$old_ready")"
+    old_pid="${base_ready#runner-}"
+    old_pid="${old_pid%.json}"
+    if [[ "$old_pid" =~ ^[0-9]+$ ]] && ! kill -0 "$old_pid" 2>/dev/null; then
+      rm -f "$old_ready" 2>/dev/null || true
+    fi
+  done
+  RUNNER_READY="$project_dir/.danaflow/runner-$$.json"
+  rm -f "$RUNNER_READY"
+  python3 "$DANAFLOW_ROOT/bin/danaflow-runner.py" --cwd "$project_dir" --ready-file "$RUNNER_READY" &
+  RUNNER_PID=$!
+
+  local i=0
+  while [[ $i -lt 50 ]]; do
+    if [[ -s "$RUNNER_READY" ]]; then
+      break
+    fi
+    if ! kill -0 "$RUNNER_PID" 2>/dev/null; then
+      echo "danaflow: loopback runner failed to start" >&2
+      return 1
+    fi
+    sleep 0.1
+    i=$((i + 1))
+  done
+
+  if [[ ! -s "$RUNNER_READY" ]]; then
+    echo "danaflow: timed out waiting for loopback runner ready file" >&2
+    return 1
+  fi
+
+  local coords
+  coords="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d["url"]); print(d["token"])' "$RUNNER_READY")"
+  export DANAFLOW_RUNNER_URL="$(printf '%s\n' "$coords" | sed -n '1p')"
+  export DANAFLOW_RUNNER_TOKEN="$(printf '%s\n' "$coords" | sed -n '2p')"
+}
+
 run_server_cmd() {
   local mode="$1"
   shift
@@ -161,10 +229,13 @@ run_server_cmd() {
     "$MO_BIN" run --root "$RESOLVED_PROJECT_DIR" "$DANAFLOW_ROOT/main.mo" auth-check >/dev/null
   fi
 
+  start_runner "$RESOLVED_PROJECT_DIR"
   sync_public_assets "$RESOLVED_PROJECT_DIR"
   "$MO_BIN" run --root "$RESOLVED_PROJECT_DIR" "$DANAFLOW_ROOT/main.mo" seed-sync >/dev/null || true
 
-  exec "$MO_BIN" serve "$DANAFLOW_ROOT/main.mo" --bind "$bind_host" --port "$port" --data "$RESOLVED_PROJECT_DIR"
+  "$MO_BIN" serve "$DANAFLOW_ROOT/main.mo" --bind "$bind_host" --port "$port" --data "$RESOLVED_PROJECT_DIR" &
+  SERVER_PID=$!
+  wait "$SERVER_PID"
 }
 
 run_mcp_stdio() {
@@ -252,14 +323,25 @@ case "$SUB" in
   init|import)
     exec "$MO_BIN" run --root "$(pwd)" "$DANAFLOW_ROOT/main.mo" "$SUB" "$@"
     ;;
-  plan|doctor|materialize|backfill|promote|rollback|auth-check|seed-sync)
+  auth-check)
+    resolve_manifest_and_dir "$@"
+    export DANAFLOW_MANIFEST="$RESOLVED_MANIFEST_FILE"
+    cd "$RESOLVED_PROJECT_DIR"
+    exec "$MO_BIN" run --root "$RESOLVED_PROJECT_DIR" "$DANAFLOW_ROOT/main.mo" "$SUB" "$@" --manifest "$RESOLVED_MANIFEST_FILE"
+    ;;
+  plan|doctor|materialize|backfill|promote|rollback|seed-sync)
     resolve_manifest_and_dir "$@"
     export DANAFLOW_MANIFEST="$RESOLVED_MANIFEST_FILE"
     if [[ -n "$RESOLVED_ENV" ]]; then
       export DANAFLOW_ENV="$RESOLVED_ENV"
     fi
     cd "$RESOLVED_PROJECT_DIR"
-    exec "$MO_BIN" run --root "$RESOLVED_PROJECT_DIR" "$DANAFLOW_ROOT/main.mo" "$SUB" "$@" --manifest "$RESOLVED_MANIFEST_FILE"
+    start_runner "$RESOLVED_PROJECT_DIR"
+    set +e
+    "$MO_BIN" run --root "$RESOLVED_PROJECT_DIR" "$DANAFLOW_ROOT/main.mo" "$SUB" "$@" --manifest "$RESOLVED_MANIFEST_FILE"
+    rc=$?
+    set -e
+    exit "$rc"
     ;;
   *)
     echo "danaflow: unknown command '$SUB'" >&2

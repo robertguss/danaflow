@@ -24,6 +24,7 @@ use Engine.Dag{ExecutionPlan}
 use Engine.Diff
 use Engine.Executor
 use Engine.Introspect
+use Engine.Proc
 use Engine.Venv{EnvBinding}
 use Http
 use Json
@@ -106,6 +107,7 @@ end
 fn load_and_sync(
   files: Files,
   cmd: Command,
+  net: Network,
   clock: Clock,
   env: Env,
   introspect?: Bool,
@@ -124,7 +126,7 @@ fn load_and_sync(
     fn(e) Dag.dag_err_text(e) end
   )
   (intr_map, graph) = if introspect?
-    Introspect.build_lineage_graph(files.read_only, cmd, m, plan.topo_order)
+    Introspect.build_lineage_graph(files.read_only, cmd, net, env, m, plan.topo_order)
   else
     ({}, Introspect.ColumnLineageGraph(edges: [], assets_columns: {}))
   end
@@ -206,7 +208,7 @@ fn run_pipeline_sync(
   full_plan = try Dag.plan_execution(files.read_only, m, prev_state, [], None, false).map_error(
     fn(e) Dag.dag_err_text(e) end
   )
-  (intr_map, _) = Introspect.build_lineage_graph(files.read_only, cmd, m, full_plan.topo_order)
+  (intr_map, _) = Introspect.build_lineage_graph(files.read_only, cmd, net, env, m, full_plan.topo_order)
   _synced = try ControlPlane.sync_manifest(files, dbp, clock, m, full_plan, intr_map, principal)
     .map_error(fn(e) Schema.store_err_text(e) end)
 
@@ -326,7 +328,7 @@ fn queue_and_broadcast(
   ensure_dot_danaflow(files)
   dbp = db_path(env)
   env_name = env_name_from_env(env)
-  (m, _, _, _) = try load_and_sync(files, cmd, clock, env, false, principal)
+  (m, _, _, _) = try load_and_sync(files, cmd, net, clock, env, false, principal)
   prev_state = try ControlPlane.last_state_map(files.read_only, dbp).map_error(
     fn(e) Schema.store_err_text(e) end
   )
@@ -362,6 +364,8 @@ end
 
 fn execute_promote_sql(
   cmd: Command,
+  net: Network,
+  env: Env,
   m: Manifest,
   env_name: Text,
   target_env: Text,
@@ -374,24 +378,9 @@ fn execute_promote_sql(
   sql_txt = stmts.join("\n")
   res = case sqlite_path_from_uri(uri)
     Some(sq_path):
-      if wrapper.empty?
-        Command.run(cmd, "sqlite3", [sq_path, sql_txt], 30.seconds)
-      else
-        wp = wrapper.first or "sqlite3"
-        Command.run(cmd, wp, wrapper.drop(1).concat(["sqlite3", sq_path, sql_txt]), 30.seconds)
-      end
+      Proc.run_proc(cmd, net, env, wrapper, "sqlite3", [sq_path, sql_txt], 30)
     None:
-      if wrapper.empty?
-        Command.run(cmd, "psql", ["-v", "ON_ERROR_STOP=1", uri, "-c", sql_txt], 30.seconds)
-      else
-        wp = wrapper.first or "psql"
-        Command.run(
-          cmd,
-          wp,
-          wrapper.drop(1).concat(["psql", "-v", "ON_ERROR_STOP=1", uri, "-c", sql_txt]),
-          30.seconds
-        )
-      end
+      Proc.run_proc(cmd, net, env, wrapper, "psql", ["-v", "ON_ERROR_STOP=1", uri, "-c", sql_txt], 30)
   end
   case res
     Ok(out):
@@ -423,7 +412,7 @@ fn promote_world_live(
     Ok(bs): bs
     Error(_): []
   end
-  try execute_promote_sql(cmd, m, env_name, target_env, bindings)
+  try execute_promote_sql(cmd, net, env, m, env_name, target_env, bindings)
   (snap, _lres) = try ControlPlane.land_and_promote_world(
     files,
     dbp,
@@ -463,7 +452,7 @@ fn rollback_env_live(
     Ok(bs): bs
     Error(_): []
   end
-  try execute_promote_sql(cmd, m, env_name, env_name_target, bindings)
+  try execute_promote_sql(cmd, net, env, m, env_name, env_name_target, bindings)
   rb = try ControlPlane.rollback_virtual_env(
     files,
     dbp,
@@ -480,6 +469,7 @@ end
 fn preview_asset_data(
   rf: ReadFiles,
   cmd: Command,
+  net: Network,
   env: Env,
   asset_key: Text
 ) : Result(Json, Text)
@@ -498,7 +488,7 @@ fn preview_asset_data(
       q = "SELECT * FROM #{vname} LIMIT 25;"
       case sqlite_path_from_uri(uri)
         Some(sq_path):
-          case Command.run(cmd, "sqlite3", ["-json", sq_path, q], 10.seconds)
+          case Proc.run_proc(cmd, net, env, [], "sqlite3", ["-json", sq_path, q], 10)
             Ok(out) if out.status == 0:
               rows_j = case Json.parse(out.stdout)
                 Ok(j): j
@@ -589,7 +579,9 @@ fn run_cron_scheduler_tick(
 ) : Result(Unit, Text)
   dbp = db_path(env)
   return Ok(Unit) if not files.read_only.exists?(manifest_path(env))
-  (_m, _p, _a, _g) = try load_and_sync(files, cmd, clock, env, false, "danaflow-scheduler")
+  if not files.read_only.exists?(dbp)
+    (_m, _p, _a, _g) = try load_and_sync(files, cmd, net, clock, env, false, "danaflow-scheduler")
+  end
   scheds = try ControlPlane.list_schedules(files.read_only, dbp).map_error(
     fn(e) Schema.store_err_text(e) end
   )
@@ -650,6 +642,11 @@ fn run_worker_tick(
 ) : Result(Int, Text)
   dbp = db_path(env)
   return Ok(0) if not files.read_only.exists?(dbp) or not files.read_only.exists?(manifest_path(env))
+  recent = try ControlPlane.list_runs(files.read_only, dbp, 15).map_error(
+    fn(e) Schema.store_err_text(e) end
+  )
+  has_active = recent.any?(fn(r) r.status == "queued" or r.status == "running" end)
+  return Ok(0) if not has_active
   m = try Config.load_manifest(files.read_only, manifest_path(env), env).map_error(
     fn(e) Config.config_err_text(e) end
   )
@@ -669,17 +666,29 @@ end
 fn build_lineage_payload(
   rf: ReadFiles,
   cmd: Command,
+  net: Network,
   env: Env,
   asset_opt: Option(Text),
   column_opt: Option(Text)
 ) : Result(Json, Text)
-  m = try Config.load_manifest(rf, manifest_path(env), env).map_error(
-    fn(e) Config.config_err_text(e) end
-  )
-  plan = try Dag.plan_execution(rf, m, {}, [], None, false).map_error(
-    fn(e) Dag.dag_err_text(e) end
-  )
-  (_, graph) = Introspect.build_lineage_graph(rf, cmd, m, plan.topo_order)
+  stored = case ControlPlane.list_assets(rf, db_path(env))
+    Ok(xs): xs
+    Error(_): []
+  end
+  graph = if not stored.empty?
+    Introspect.graph_from_cached_columns(
+      stored.map(fn(a) (a.key, a.deps, a.columns_json) end)
+    )
+  else
+    m = try Config.load_manifest(rf, manifest_path(env), env).map_error(
+      fn(e) Config.config_err_text(e) end
+    )
+    plan = try Dag.plan_execution(rf, m, {}, [], None, false).map_error(
+      fn(e) Dag.dag_err_text(e) end
+    )
+    (_, g) = Introspect.build_lineage_graph(rf, cmd, net, env, m, plan.topo_order)
+    g
+  end
   blast = case (asset_opt, column_opt)
     (Some(ak), Some(ck)) if not ak.trim.empty? and not ck.trim.empty?:
       Some(Introspect.column_blast_radius(graph, ak.trim, ck.trim))
