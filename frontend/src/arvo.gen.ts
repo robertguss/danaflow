@@ -81,11 +81,50 @@ export interface SchedulesSensorsProps {
 
 export type SchedulesSensorsPageProps = SchedulesSensorsProps & SharedProps;
 
+export interface MetricCatalogView {
+  key: string;
+  label: string;
+  asset: string;
+  measure: string;
+  format: string;
+  dimensions: string[];
+  time_dimension: string | null;
+  min_group_size: number;
+  effective_min_group_size: number;
+  privacy_tags: string[];
+  certified: boolean;
+}
+
+export interface DashboardCardRecord {
+  id: string;
+  title: string;
+  metric_key: string;
+  dimensions: string[];
+  filters_json: string;
+  chart_type: string;
+  limit: number;
+  created_by: string;
+  created_at: string;
+}
+
+export interface MetricsStudioProps {
+  project_name: string;
+  active_env: string;
+  policy_min_group_size: number;
+  metrics: MetricCatalogView[];
+  dashboards: DashboardCardRecord[];
+  virtual_envs: ({ active: boolean; bindings_json: string; created_at: string; created_by: string; env_name: string; key: string; promoted_from: string | null; version: number; world_id: string | null })[];
+  danabook_url: string | null;
+}
+
+export type MetricsStudioPageProps = MetricsStudioProps & SharedProps;
+
 export interface ArvoPagePropsMap {
   AssetDetail: AssetDetailPageProps;
   AssetGraph: AssetGraphPageProps;
   GovernanceAudit: GovernanceAuditPageProps;
   Login: LoginPageProps;
+  MetricsStudio: MetricsStudioPageProps;
   RunsTimeline: RunsTimelinePageProps;
   SchedulesSensors: SchedulesSensorsPageProps;
 }

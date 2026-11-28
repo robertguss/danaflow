@@ -9,6 +9,7 @@ use Auth.Guard
 use Command
 use Engine.Dag
 use Engine.Executor
+use Engine.Metrics
 use Engine.Runner
 use Engine.Venv
 use Json
@@ -38,6 +39,7 @@ api
   get "/assets/:key" Routes.show_asset_detail
   get "/runs" Routes.show_runs_timeline
   get "/schedules" Routes.show_schedules_sensors
+  get "/metrics" Routes.show_metrics_studio
   get "/governance" Routes.show_governance_audit
 
   scope "/api"
@@ -61,6 +63,11 @@ api
     post "/virtual-envs/rollback" Routes.api_rollback_env
     post "/schedules/:key/toggle" Routes.api_toggle_schedule
     get "/search" Routes.api_search
+    get "/metrics" Routes.api_list_metrics
+    post "/metrics/query" Routes.api_query_metric
+    get "/dashboards" Routes.api_list_dashboards
+    post "/dashboards" Routes.api_save_dashboard
+    post "/dashboards/:id/delete" Routes.api_delete_dashboard
     post "/governance/verify-ledger" Routes.api_verify_ledger
     post "/reload" Routes.api_reload_manifest
   end
@@ -446,6 +453,119 @@ fn main(
     return c
   end
 
+  if sub == "metrics"
+    e = eff_env(env, raw)
+    mp = manifest_for_cli(e, raw)
+    c = case Config.load_manifest(files.read_only, mp, e)
+      Error(ce):
+        console.error(Config.config_err_text(ce))
+        1
+      Ok(m):
+        pol_k = Metrics.policy_min_group_size(files.read_only, m)
+        console.print(
+          Json.Object({
+            "project": Json.String(m.project.name),
+            "policy_min_group_size": Json.int(pol_k),
+            "metrics": m.metrics.to_json
+          }).to_text
+        )
+        0
+    end
+    return c
+  end
+
+  if sub == "query"
+    e = eff_env(env, raw)
+    mp = manifest_for_cli(e, raw)
+    var metric_key_opt = flag_val(raw, "--metric")
+    var raw_where = []
+    var j = 1
+    while j < raw.size
+      tok = (raw.get(j) or "").trim
+      if tok == "--where" and j + 1 < raw.size
+        raw_where = raw_where.append(raw.get(j + 1) or "")
+        j += 2
+      else if tok.starts_with?("--where=")
+        raw_where = raw_where.append(tok.drop_prefix("--where=") or "")
+        j += 1
+      else if ["--manifest", "--env", "--by", "--dimensions", "--limit", "--venv", "--metric"].contains?(tok)
+        j += 2
+      else if tok.starts_with?("-")
+        j += 1
+      else if tok.ends_with?(".toml")
+        j += 1
+      else
+        if metric_key_opt is None and not tok.empty?
+          metric_key_opt = Some(tok)
+        end
+        j += 1
+      end
+    end
+
+    mk = case metric_key_opt
+      Some(k) if not k.trim.empty?: k.trim
+      Some(_) | None:
+        console.error("usage: danaflow query <METRIC> [MANIFEST] [--by d1,d2] [--where col=val] [--limit N] [--venv NAME]")
+        return 2
+    end
+
+    var filters = []
+    for rw in raw_where
+      w = rw.trim
+      var parsed_flt = None
+      for op in ["!=", ">=", "<=", "=", ">", "<"]
+        if w.contains?(op)
+          parts = w.split(op)
+          if parts.size >= 2
+            lhs = (parts.get(0) or "").trim
+            rhs = parts.drop(1).join(op).trim
+            if not lhs.empty? and not rhs.empty?
+              parsed_flt = Some(Metrics.MetricFilter(column: lhs, op: op, value: rhs))
+              break
+            end
+          end
+        end
+      end
+      case parsed_flt
+        Some(f): filters = filters.append(f)
+        None:
+          console.error("invalid --where clause '#{rw}' (expected col=val, col!=val, col>=val, etc.)")
+          return 2
+      end
+    end
+
+    by_vals = flag_vals(raw, "--by")
+    dims = if by_vals.empty?: flag_vals(raw, "--dimensions") else: by_vals
+    lim = case flag_val(raw, "--limit")
+      Some(s): (s.trim.to_int or 100)
+      None: 100
+    end
+    venv = flag_val(raw, "--venv")
+
+    c = case Config.load_manifest(files.read_only, mp, e)
+      Error(ce):
+        console.error(Config.config_err_text(ce))
+        1
+      Ok(m):
+        qreq = Metrics.MetricQueryRequest(
+          metric_key: mk,
+          dimensions: dims,
+          filters: filters,
+          limit: lim,
+          virtual_env: venv
+        )
+        case Metrics.execute_metric_query(files.read_only, cmd, net, e, m, qreq)
+          Ok(qres):
+            console.print(qres.to_json.to_text)
+            0
+          Error(qe):
+            console.error(qe)
+            1
+        end
+    end
+    return c
+  end
+
   console.error("unknown command '#{sub}'")
   2
 end
@@ -496,6 +616,7 @@ test "DanaFlow contracts, Inertia pages, background wave worker, Stage World pro
   assert ct_txt.contains?("\"component\":\"RunsTimeline\"")
   assert ct_txt.contains?("\"component\":\"SchedulesSensors\"")
   assert ct_txt.contains?("\"component\":\"GovernanceAudit\"")
+  assert ct_txt.contains?("\"component\":\"MetricsStudio\"")
   assert ct_txt.contains?("\"component\":\"Login\"")
 
   manifest_json = "{\"src/main.tsx\":{\"file\":\"static/app-1.js\",\"css\":[\"static/app-1.css\"],\"isEntry\":true}}"
@@ -530,6 +651,17 @@ test "DanaFlow contracts, Inertia pages, background wave worker, Stage World pro
     schedule = "30 20 * * *"
     min_rows = 10
     checks = [{ name = "dana_tests", kind = "dana_test", blocking = true }]
+
+    [metric.avg_gpa]
+    asset = "retention_cohorts"
+    label = "Cohort Average GPA"
+    measure = "avg"
+    column = "gpa"
+    format = "decimal"
+    dimensions = ["term"]
+    time_dimension = "term"
+    min_group_size = 5
+    certified = true
     """
 
   files = Files.in_memory({
@@ -642,15 +774,59 @@ test "DanaFlow contracts, Inertia pages, background wave worker, Stage World pro
   assert rb_res.status == 200
   assert must_json_ok(rb_res).int_at("snapshot.version") == Some(3)
 
-  # 5. MCP Protocol (18 tools + 4 resources + doctor tool call)
+  # 4b. Semantic Layer Metrics & Saved Dashboard Cards
+  ms_res = app.send(Api.get("/metrics").with_header("X-Inertia", "true"))
+  assert ms_res.status == 200
+  assert must_page_ok(ms_res).component == "MetricsStudio"
+  assert (must_json_ok(ms_res).list_at("props.metrics") or []).size == 1
+
+  ml_res = app.send(Api.get("/api/metrics"))
+  assert ml_res.status == 200
+  assert (must_json_ok(ml_res).list_at("metrics") or []).size == 1
+
+  dash_save = app.send(
+    Api.post("/api/dashboards").with_json(
+      Json.Object({
+        "title": Json.String("GPA Trend"),
+        "metric_key": Json.String("avg_gpa"),
+        "dimensions": Json.Array([Json.String("term")]),
+        "chart_type": Json.String("bar"),
+        "limit": Json.int(50)
+      })
+    )
+  )
+  assert dash_save.status == 201
+  saved_card_id = must_json_ok(dash_save).text_at("card.id") or ""
+  assert not saved_card_id.empty?
+
+  dash_list = app.send(Api.get("/api/dashboards"))
+  assert dash_list.status == 200
+  assert (must_json_ok(dash_list).list_at("dashboards") or []).size == 1
+
+  # 5. MCP Protocol (21 tools + 5 resources + doctor & metrics tool calls)
   init_res = app.send(Api.post("/mcp").with_json(mcp_rpc(1, "initialize", Json.Object({}))))
   assert init_res.status == 200
   tools_res = app.send(Api.post("/mcp").with_json(mcp_rpc(2, "tools/list", Json.Object({}))))
   assert tools_res.status == 200
-  assert (must_json_ok(tools_res).list_at("result.tools") or []).size == 18
+  assert (must_json_ok(tools_res).list_at("result.tools") or []).size == 21
 
   res_res = app.send(Api.post("/mcp").with_json(mcp_rpc(3, "resources/list", Json.Object({}))))
-  assert (must_json_ok(res_res).list_at("result.resources") or []).size == 4
+  assert (must_json_ok(res_res).list_at("result.resources") or []).size == 5
+
+  lm_res = app.send(Api.post("/mcp").with_json(mcp_call(41, "danaflow_list_metrics", Json.Object({}))))
+  assert lm_res.status == 200
+  assert (must_json_ok(lm_res).list_at("result.structuredContent.metrics") or []).size == 1
+
+  ld_res = app.send(Api.post("/mcp").with_json(mcp_call(42, "danaflow_list_dashboards", Json.Object({}))))
+  assert ld_res.status == 200
+  assert (must_json_ok(ld_res).list_at("result.structuredContent.dashboards") or []).size == 1
+
+  dash_del = app.send(
+    Api.post("/api/dashboards/#{saved_card_id}/delete").with_json(Json.Object({}))
+  )
+  assert dash_del.status == 200
+  dash_list2 = app.send(Api.get("/api/dashboards"))
+  assert (must_json_ok(dash_list2).list_at("dashboards") or []).size == 0
 
   doc_res = app.send(Api.post("/mcp").with_json(mcp_call(4, "danaflow_doctor", Json.Object({}))))
   assert doc_res.status == 200

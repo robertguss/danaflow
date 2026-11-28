@@ -31,4 +31,29 @@
 
 Because Mo executes its HTTP/control-plane server inside a confined sandbox (cleared env vars, restricted binary search paths, Landlock/network guardrails), `bin/danaflow` automatically starts a lightweight loopback host command runner sidecar ([bin/danaflow-runner.py](bin/danaflow-runner.py)) bound strictly to `127.0.0.1:<ephemeral>` with a per-launch 256-bit Bearer token. Subprocess execution is pinned to that loopback authority via `net.allow_hosts`, allowing real `uv`, `fnox`, `dana`, `sqlkeel`, Keel CLIs, and Postgres helpers to run with the host's real toolchain environment (pass `DANAFLOW_NO_RUNNER=1` to force direct Mo `Command.run`).
 
-Set `DANABOOK_URL` (e.g., `http://127.0.0.1:8080`) to enable context-preserving **Open in DanaBook** links directly from Asset Detail views.
+Set `DANABOOK_URL` (e.g., `http://127.0.0.1:8080`) to enable context-preserving **Open in DanaBook** links directly from Asset Detail and Metrics Studio views.
+
+## Governed Semantic Layer & Zero-Cost BI Studio
+
+Declare certified metrics directly in `danaflow.toml`:
+
+```toml
+[metric.avg_gpa]
+asset = "stg_enrollments"
+label = "Average GPA"
+measure = "avg"
+column = "gpa"
+format = "decimal"
+dimensions = ["term", "department", "status"]
+time_dimension = "term"
+privacy_tags = ["ferpa"]
+min_group_size = 5
+certified = true
+```
+
+- **Compile-time Governance & FERPA/k-Anonymity:** `Engine.Metrics` validates dimensions and filters against explicit allowlists, blocks SQL injection, inherits `min_group_size` from `dana.policy` when privacy tags or Dana assets apply, enforces `HAVING COUNT(*) >= k`, and counts `suppressed_groups`.
+- **Interactive BI Studio (`GET /metrics`):** Zero-dependency React + SVG charts (`bar`, `line`, `kpi`, `table`), Virtual Data Environment selector, suppression alert banner, compiled SQL viewer, and persistent Saved Dashboard Cards stored in `.danaflow.modb` (`POST /api/dashboards`).
+- **CLI Commands:**
+  - `danaflow metrics [MANIFEST]` — list declared metrics and effective policy thresholds.
+  - `danaflow query <METRIC> [MANIFEST] [--by d1,d2] [--where col=val] [--limit N] [--venv NAME]` — run governed SQL queries against SQLite or PostgreSQL Virtual Environments.
+- **MCP 2025-03-26 (21 tools, 5 resources):** Includes `danaflow_list_metrics`, `danaflow_query_metric`, `danaflow_list_dashboards`, and resource `danaflow://metrics`.

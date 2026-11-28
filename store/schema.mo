@@ -14,6 +14,7 @@ schedules_bucket,
 alerts_bucket,
 worlds_meta_bucket,
 users_bucket,
+dashboards_bucket,
 counters_bucket,
 AssetRecord(..),
 RunRecord(..),
@@ -26,6 +27,7 @@ ScheduleRuntimeRecord(..),
 AlertReceipt(..),
 StageWorldMeta(..),
 AdminUserRecord(..),
+DashboardCardRecord(..),
 AuditItem(..),
 SearchHitView(..),
 WorldStageDiffArgs(..),
@@ -51,6 +53,7 @@ schedules_table,
 alerts_table,
 worlds_meta_table,
 users_table,
+dashboards_table,
 counters_table,
 ledger_schema,
 search_fts_index,
@@ -78,6 +81,7 @@ schedules_bucket = "df_schedules"
 alerts_bucket = "df_alerts"
 worlds_meta_bucket = "df_worlds_meta"
 users_bucket = "df_users"
+dashboards_bucket = "df_dashboards"
 counters_bucket = "df_counters"
 
 ## Resolves control-plane MoDB file path (`DANAFLOW_DB_PATH` or `.danaflow/danaflow.modb`).
@@ -261,6 +265,18 @@ struct AdminUserRecord
   created_at: Text
 end
 
+struct DashboardCardRecord
+  id: Text
+  title: Text
+  metric_key: Text
+  dimensions: List(Text)
+  filters_json: Text
+  chart_type: Text
+  limit: Int
+  created_by: Text
+  created_at: Text
+end
+
 struct AuditItem
   seq: Int
   principal: Text
@@ -392,6 +408,10 @@ end
 
 fn users_table() : Table.Table(Text, AdminUserRecord)
   Table.text_key[AdminUserRecord](users_bucket)
+end
+
+fn dashboards_table() : Table.Table(Text, DashboardCardRecord)
+  Table.text_key[DashboardCardRecord](dashboards_bucket)
 end
 
 fn counters_table() : Table.Table(Text, Int)

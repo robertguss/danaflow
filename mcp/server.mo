@@ -13,6 +13,7 @@ use Auth.Guard
 use Command
 use Engine.Dag
 use Engine.Executor
+use Engine.Metrics
 use Engine.Runner
 use Json
 use Manifest.Config
@@ -240,11 +241,42 @@ fn tool_defs() : List(Mcp.ToolDef)
         ["schedule_key", "enabled"]
       ),
       read_only?: false
+    ),
+    Mcp.ToolDef(
+      name: "danaflow_list_metrics",
+      description: "List all certified governed semantic metrics ([metric.*]), allowed dimensions, and FERPA policy min_group_size.",
+      input_schema: Mcp.object_schema({}, []),
+      read_only?: true
+    ),
+    Mcp.ToolDef(
+      name: "danaflow_query_metric",
+      description: "Compile and execute a governed semantic metric query against the Virtual Data Environment with strict k-anonymity cell suppression.",
+      input_schema: Mcp.object_schema(
+        {
+          "metric_key": str_prop("Declared metric key from danaflow.toml"),
+          "dimensions": str_array_prop("Allowed GROUP BY dimensions"),
+          "filters": Json.Object({
+            "type": Json.String("array"),
+            "description": Json.String("Optional filter objects: [{column, op, value}]"),
+            "items": Json.Object({"type": Json.String("object")})
+          }),
+          "limit": int_prop("Max rows (1..500, default 100)"),
+          "virtual_env": str_prop("Optional Virtual Env override (default active env virtual_env)")
+        },
+        ["metric_key"]
+      ),
+      read_only?: true
+    ),
+    Mcp.ToolDef(
+      name: "danaflow_list_dashboards",
+      description: "List saved governed BI dashboard cards stored in the MoDB control plane.",
+      input_schema: Mcp.object_schema({}, []),
+      read_only?: true
     )
   ]
 end
 
-## Exactly 4 MCP resources exposed by `resources/list`.
+## Exactly 5 MCP resources exposed by `resources/list`.
 fn resource_defs() : List(Mcp.ResourceDef)
   [
     Mcp.ResourceDef(
@@ -270,6 +302,12 @@ fn resource_defs() : List(Mcp.ResourceDef)
       name: "DanaFlow Agent Guide",
       description: "Workflow guide for AI operators triaging failures and staging pipeline diffs",
       mime_type: "text/markdown"
+    ),
+    Mcp.ResourceDef(
+      uri: "danaflow://metrics",
+      name: "Governed Semantic Metrics Catalog",
+      description: "Certified [metric.*] definitions, dimensions, and FERPA min_group_size thresholds",
+      mime_type: "application/json"
     )
   ]
 end
@@ -362,6 +400,20 @@ fn handle_read_resource(
     Mcp.resource_response(
       rpc_id,
       [Mcp.ResourceContent(uri: uri, mime_type: "text/markdown", text: guide_markdown())]
+    )
+  else if uri == "danaflow://metrics"
+    out_txt = case Config.load_manifest(rf, Runner.manifest_path(env), env)
+      Ok(m):
+        Json.Object({
+          "project": Json.String(m.project.name),
+          "policy_min_group_size": Json.int(Metrics.policy_min_group_size(rf, m)),
+          "metrics": m.metrics.to_json
+        }).pretty
+      Error(ce): Json.Object({"error": Json.String(Config.config_err_text(ce))}).pretty
+    end
+    Mcp.resource_response(
+      rpc_id,
+      [Mcp.ResourceContent(uri: uri, mime_type: "application/json", text: out_txt)]
     )
   else
     Mcp.json_rpc_error(
@@ -754,6 +806,76 @@ fn handle_mcp(
               Some(Json.Object({"schedule": rec.to_json}))
             )
             publish_live(resp, "mcp.schedule_toggle")
+        end
+      else if name == "danaflow_list_metrics"
+        case Config.load_manifest(rf, Runner.manifest_path(env), env)
+          Error(ce): Mcp.tool_error(rpc_id, Config.config_err_text(ce))
+          Ok(m):
+            pol_k = Metrics.policy_min_group_size(rf, m)
+            Mcp.tool_ok(
+              rpc_id,
+              "#{m.metrics.size} governed metric(s) (policy min_group_size=#{pol_k}).",
+              Some(
+                Json.Object({
+                  "project": Json.String(m.project.name),
+                  "policy_min_group_size": Json.int(pol_k),
+                  "metrics": m.metrics.to_json
+                })
+              )
+            )
+        end
+      else if name == "danaflow_query_metric"
+        mk = case req_text(args, "metric_key")
+          Ok(v): v
+          Error(e): return Mcp.tool_error(rpc_id, e)
+        end
+        m = case Config.load_manifest(rf, Runner.manifest_path(env), env)
+          Ok(man): man
+          Error(ce): return Mcp.tool_error(rpc_id, Config.config_err_text(ce))
+        end
+        dims = str_list_arg(args, "dimensions")
+        var flts = []
+        for fitem in args.list_at("filters") or []
+          case fitem
+            Json.Object(fm):
+              col = (fitem.text_at("column") or "").trim
+              if not col.empty?
+                fop = (fitem.text_at("op") or "=").trim
+                fval = case fm.get("value")
+                  Some(Json.String(s)): s
+                  Some(v): v.to_text
+                  None: ""
+                end
+                flts = flts.append(Metrics.MetricFilter(column: col, op: fop, value: fval))
+              end
+            Json.Null | Json.Boolean(_) | Json.Number(_) | Json.String(_) | Json.Array(_): Unit
+          end
+        end
+        mreq = Metrics.MetricQueryRequest(
+          metric_key: mk,
+          dimensions: dims,
+          filters: flts,
+          limit: args.int_at("limit") or 100,
+          virtual_env: args.text_at("virtual_env")
+        )
+        case Metrics.execute_metric_query(rf, cmd, net, env, m, mreq)
+          Error(e): Mcp.tool_error(rpc_id, e)
+          Ok(qres):
+            Mcp.tool_ok(
+              rpc_id,
+              "Metric '#{qres.metric_key}': #{qres.rows.size} row(s), #{qres.suppressed_groups} suppressed group(s) (k>=#{qres.min_group_size_enforced}).",
+              Some(qres.to_json)
+            )
+        end
+      else if name == "danaflow_list_dashboards"
+        case ControlPlane.list_dashboards(rf, dbp)
+          Error(se): Mcp.tool_error(rpc_id, store_err_text(se))
+          Ok(cards):
+            Mcp.tool_ok(
+              rpc_id,
+              "#{cards.size} saved governed dashboard card(s).",
+              Some(Json.Object({"dashboards": cards.to_json}))
+            )
         end
       else
         Mcp.tool_error(rpc_id, "unknown tool '#{name}'")

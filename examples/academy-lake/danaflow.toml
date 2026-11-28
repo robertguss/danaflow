@@ -62,3 +62,40 @@ checks = [{ name = "dana_tests", kind = "dana_test", blocking = true }]
 [schedule.nightly_cohorts]
 cron = "30 20 * * *"
 assets = ["retention_cohorts"]
+
+[metric.avg_gpa]
+asset = "stg_enrollments"
+label = "Average GPA"
+description = "Mean course GPA across synthetic student enrollments (inherits k>=10 FERPA suppression from dana.policy)"
+measure = "avg"
+column = "gpa"
+format = "decimal"
+dimensions = ["term", "department", "status", "cohort_year"]
+time_dimension = "term"
+privacy_tags = ["ferpa"]
+min_group_size = 5
+certified = true
+
+[metric.enrollment_count]
+asset = "stg_enrollments"
+label = "Enrollment Count"
+description = "Total course enrollment records (min_group_size=5 suppresses tiny departments)"
+measure = "count"
+format = "number"
+dimensions = ["term", "department", "status", "cohort_year"]
+time_dimension = "term"
+min_group_size = 5
+certified = true
+
+[metric.completion_rate]
+asset = "stg_enrollments"
+label = "Course Completion Rate"
+description = "Percentage of enrollments reaching completed status (FERPA policy k>=10)"
+measure = "expr"
+expr = "ROUND(100.0 * SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END) / COUNT(*), 2)"
+format = "percent"
+dimensions = ["term", "department", "cohort_year"]
+time_dimension = "term"
+privacy_tags = ["ferpa"]
+min_group_size = 10
+certified = true

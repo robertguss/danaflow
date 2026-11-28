@@ -45,6 +45,14 @@ api_toggle_schedule,
 api_search,
 api_verify_ledger,
 api_reload_manifest,
+MetricCatalogView(..),
+MetricsStudioProps(..),
+show_metrics_studio,
+api_list_metrics,
+api_query_metric,
+api_list_dashboards,
+api_save_dashboard,
+api_delete_dashboard,
 webhook_sensor,
 post_mcp,
 job_scheduler_tick,
@@ -66,6 +74,7 @@ use Date
 use Engine.Dag
 use Engine.Executor
 use Engine.Introspect{ColumnEdge, ColumnMeta}
+use Engine.Metrics
 use Engine.Runner
 use Json
 use Manifest.Config
@@ -76,6 +85,7 @@ use Store.Schema{
   AssetRecord,
   AuditItem,
   CheckRecord,
+  DashboardCardRecord,
   ObservationRecord,
   PartitionStateRecord,
   RunRecord,
@@ -167,6 +177,30 @@ struct GovernanceProps
   doctor_json: Json
 end
 
+struct MetricCatalogView
+  key: Text
+  label: Text
+  asset: Text
+  measure: Text
+  format: Text
+  dimensions: List(Text)
+  time_dimension: Option(Text)
+  min_group_size: Int
+  effective_min_group_size: Int
+  privacy_tags: List(Text)
+  certified: Bool
+end
+
+struct MetricsStudioProps
+  project_name: Text
+  active_env: Text
+  policy_min_group_size: Int
+  metrics: List(MetricCatalogView)
+  dashboards: List(DashboardCardRecord)
+  virtual_envs: List(VirtualEnvSnapshot)
+  danabook_url: Option(Text)
+end
+
 struct LoginProps
   auth_required: Bool
   default_email: Text
@@ -205,6 +239,12 @@ fn contracts() : List(Inertia.PageContract)
     Inertia.page_contract[GovernanceProps, SharedProps](
       "GovernanceAudit",
       ["/governance"],
+      Inertia.Of,
+      Inertia.Of
+    ),
+    Inertia.page_contract[MetricsStudioProps, SharedProps](
+      "MetricsStudio",
+      ["/metrics"],
       Inertia.Of,
       Inertia.Of
     ),
@@ -770,6 +810,273 @@ fn show_schedules_sensors(
     make_shared(Some(principal), flash, project_name_ro(rf, env), env)
   )
   Ok(Flash.clear_if_present(res, had_f, Guard.secure_cookies?(env)))
+end
+
+fn build_metric_catalog(rf: ReadFiles, m: Config.Manifest) : List(MetricCatalogView)
+  var out = []
+  for mt in m.metrics
+    eff_k = case m.assets.find(fn(a) a.key == mt.asset end)
+      Some(asset): Metrics.effective_min_group_size(rf, m, mt, asset)
+      None: mt.min_group_size
+    end
+    out = out.append(
+      MetricCatalogView(
+        key: mt.key,
+        label: mt.label,
+        asset: mt.asset,
+        measure: mt.measure,
+        format: mt.format,
+        dimensions: mt.dimensions,
+        time_dimension: mt.time_dimension,
+        min_group_size: mt.min_group_size,
+        effective_min_group_size: eff_k,
+        privacy_tags: mt.privacy_tags,
+        certified: mt.certified
+      )
+    )
+  end
+  out
+end
+
+fn parse_metric_filters(body: Json) : Result(List(Metrics.MetricFilter), AppError)
+  raw = body.list_at("filters") or []
+  var out = []
+  for item in raw
+    case item
+      Json.Object(fm):
+        col = (item.text_at("column") or "").trim
+        if col.empty?
+          return Error(AppBadRequest(reason: "each filter requires a non-empty 'column'"))
+        end
+        op = (item.text_at("op") or "=").trim
+        val = case fm.get("value")
+          Some(Json.String(s)): s
+          Some(Json.Array(vs)):
+            vs.map(
+              fn(v)
+                case v
+                  Json.String(s2): s2
+                  Json.Null | Json.Boolean(_) | Json.Number(_) | Json.Array(_) | Json.Object(_):
+                    v.to_text
+                end
+              end
+            ).join(", ")
+          Some(v): v.to_text
+          None: ""
+        end
+        out = out.append(Metrics.MetricFilter(column: col, op: op, value: val))
+      Json.Null | Json.Boolean(_) | Json.Number(_) | Json.String(_) | Json.Array(_):
+        return Error(AppBadRequest(reason: "each filter entry must be a JSON object"))
+    end
+  end
+  Ok(out)
+end
+
+## `GET /metrics` — Governed Semantic Layer & Zero-Cost BI Studio (`ReadFiles`-only).
+fn show_metrics_studio(
+  req: Api.Request,
+  rf: ReadFiles,
+  clock: Clock,
+  env: Env
+) : Result(Api.Response, AppError)
+  principal = case Guard.authenticate_session(req, rf, clock, env)
+    Ok(p): p
+    Error(_): return Ok(Inertia.redirect("/login"))
+  end
+  cfg = try load_inertia_config(rf, env)
+  if Inertia.check_version(req, cfg) is Some(c)
+    return Ok(c)
+  end
+  m = try Config.load_manifest(rf, Runner.manifest_path(env), env).map_error(
+    fn(e) AppServerFailed(reason: Config.config_err_text(e)) end
+  )
+  env_name = Runner.env_name_from_env(env)
+  prof = Config.active_env_profile(m, env_name)
+  dbp = db_path(env)
+  cards = if rf.exists?(dbp)
+    try ControlPlane.list_dashboards(rf, dbp).map_error(map_store)
+  else
+    []
+  end
+  venvs = if rf.exists?(dbp)
+    snap = try ControlPlane.read_asset_graph_snapshot(rf, dbp, 5).map_error(map_store)
+    snap.virtual_envs
+  else
+    []
+  end
+  fk = flash_key(env)
+  (flash, had_f) = Flash.take(req, fk)
+  props = MetricsStudioProps(
+    project_name: m.project.name,
+    active_env: prof.virtual_env,
+    policy_min_group_size: Metrics.policy_min_group_size(rf, m),
+    metrics: build_metric_catalog(rf, m),
+    dashboards: cards,
+    virtual_envs: venvs,
+    danabook_url: env.get("DANABOOK_URL")
+  )
+  res = Inertia.render(
+    req,
+    cfg,
+    "MetricsStudio",
+    json_to_obj(props.to_json),
+    make_shared(Some(principal), flash, m.project.name, env)
+  )
+  Ok(Flash.clear_if_present(res, had_f, Guard.secure_cookies?(env)))
+end
+
+## `GET /api/metrics` — Lists governed metrics declared in `danaflow.toml`.
+fn api_list_metrics(
+  req: Api.Request,
+  rf: ReadFiles,
+  clock: Clock,
+  env: Env
+) : Result(Api.Response, AppError)
+  _p = try Guard.authorize_request(req, rf, clock, env).map_error(map_guard)
+  m = try Config.load_manifest(rf, Runner.manifest_path(env), env).map_error(
+    fn(e) AppServerFailed(reason: Config.config_err_text(e)) end
+  )
+  env_name = Runner.env_name_from_env(env)
+  prof = Config.active_env_profile(m, env_name)
+  Ok(
+    Api.json_response(
+      200,
+      Json.Object({
+        "project": Json.String(m.project.name),
+        "active_env": Json.String(prof.virtual_env),
+        "policy_min_group_size": Json.int(Metrics.policy_min_group_size(rf, m)),
+        "metrics": build_metric_catalog(rf, m).to_json
+      })
+    )
+  )
+end
+
+## `POST /api/metrics/query` — Compiles & runs a governed semantic metric query with k-anonymity.
+fn api_query_metric(
+  req: Api.Request,
+  rf: ReadFiles,
+  cmd: Command,
+  net: Network,
+  clock: Clock,
+  env: Env
+) : Result(Api.Response, AppError)
+  _p = try require_auth_for_mutation(req, rf, clock, env)
+  body = try parse_body(req)
+  mk = case body.text_at("metric")
+    Some(s) if not s.trim.empty?: s.trim
+    Some(_) | None: (body.text_at("metric_key") or "").trim
+  end
+  return Error(AppBadRequest(reason: "metric is required")) if mk.empty?
+  dims_raw = str_list_field(body, "dimensions")
+  dims = if dims_raw.empty?: str_list_field(body, "by") else: dims_raw
+  filters = try parse_metric_filters(body)
+  lim = body.int_at("limit") or 100
+  venv = body.text_at("virtual_env")
+  m = try Config.load_manifest(rf, Runner.manifest_path(env), env).map_error(
+    fn(e) AppServerFailed(reason: Config.config_err_text(e)) end
+  )
+  qreq = Metrics.MetricQueryRequest(
+    metric_key: mk,
+    dimensions: dims,
+    filters: filters,
+    limit: lim,
+    virtual_env: venv
+  )
+  qres = try Metrics.execute_metric_query(rf, cmd, net, env, m, qreq).map_error(
+    fn(e) AppBadRequest(reason: e) end
+  )
+  Ok(Api.json_response(200, qres.to_json))
+end
+
+## `GET /api/dashboards` — Lists saved governed BI cards in `.danaflow.modb`.
+fn api_list_dashboards(
+  req: Api.Request,
+  rf: ReadFiles,
+  clock: Clock,
+  env: Env
+) : Result(Api.Response, AppError)
+  _p = try Guard.authorize_request(req, rf, clock, env).map_error(map_guard)
+  dbp = db_path(env)
+  cards = if rf.exists?(dbp)
+    try ControlPlane.list_dashboards(rf, dbp).map_error(map_store)
+  else
+    []
+  end
+  Ok(Api.json_response(200, Json.Object({"dashboards": cards.to_json})))
+end
+
+## `POST /api/dashboards` — Saves a governed dashboard card to `.danaflow.modb` + `_modb_audit`.
+fn api_save_dashboard(
+  req: Api.Request,
+  files: Files,
+  clock: Clock,
+  rng: SecureRandom,
+  env: Env
+) : Result(Api.Response, AppError)
+  p = try require_auth_for_mutation(req, files.read_only, clock, env)
+  body = try parse_body(req)
+  title = (body.text_at("title") or "").trim
+  return Error(AppBadRequest(reason: "title is required")) if title.empty?
+  mk = case body.text_at("metric_key")
+    Some(s) if not s.trim.empty?: s.trim
+    Some(_) | None: (body.text_at("metric") or "").trim
+  end
+  return Error(AppBadRequest(reason: "metric_key is required")) if mk.empty?
+  m = try Config.load_manifest(files.read_only, Runner.manifest_path(env), env).map_error(
+    fn(e) AppServerFailed(reason: Config.config_err_text(e)) end
+  )
+  _mt = try (m.metrics.find(fn(mt) mt.key == mk end)).or_fail(
+    AppBadRequest(reason: "unknown metric '#{mk}'")
+  )
+  dims = str_list_field(body, "dimensions")
+  filters_json = case body.list_at("filters")
+    Some(fs): Json.Array(fs).to_text
+    None: (body.text_at("filters_json") or "[]").trim
+  end
+  raw_chart = (body.text_at("chart_type") or "bar").trim.ascii_lowercase
+  chart_type = if ["bar", "line", "kpi", "table"].contains?(raw_chart): raw_chart else: "bar"
+  lim = body.int_at("limit") or 100
+  card = try ControlPlane.save_dashboard_card(
+    files,
+    db_path(env),
+    clock,
+    rng,
+    title,
+    mk,
+    dims,
+    filters_json,
+    chart_type,
+    lim,
+    p.email
+  ).map_error(map_store)
+  Ok(publish_ws(Api.json_response(201, Json.Object({"card": card.to_json})), "dashboard.saved"))
+end
+
+## `POST /api/dashboards/:id/delete` — Deletes a saved dashboard card from `.danaflow.modb`.
+fn api_delete_dashboard(
+  req: Api.Request,
+  files: Files,
+  clock: Clock,
+  env: Env,
+  id: Text
+) : Result(Api.Response, AppError)
+  p = try require_auth_for_mutation(req, files.read_only, clock, env)
+  deleted = try ControlPlane.delete_dashboard_card(
+    files,
+    db_path(env),
+    clock,
+    id,
+    p.email
+  ).map_error(map_store)
+  if not deleted
+    return Error(AppNotFound(reason: "dashboard card '#{id}' not found"))
+  end
+  Ok(
+    publish_ws(
+      Api.json_response(200, Json.Object({"deleted": Json.Boolean(true), "id": Json.String(id)})),
+      "dashboard.deleted"
+    )
+  )
 end
 
 ## `GET /governance` — Cryptographic Ledger Proof, Policy, Search & Doctor (`ReadFiles`-only).

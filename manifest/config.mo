@@ -9,6 +9,7 @@ AssetCheckSpec(..),
 GuardrailSpec(..),
 SensorDef(..),
 AssetDef(..),
+MetricDef(..),
 Manifest(..),
 ConfigError(..),
 config_err_text,
@@ -120,6 +121,23 @@ struct AssetDef
   raw_toml_sig: Text
 end
 
+struct MetricDef
+  key: Text
+  asset: Text
+  label: Text
+  description: Text
+  measure: Text
+  column: Option(Text)
+  expr: Option(Text)
+  format: Text
+  dimensions: List(Text)
+  time_dimension: Option(Text)
+  min_group_size: Int
+  privacy_tags: List(Text)
+  certified: Bool
+  owner: Text
+end
+
 struct Manifest
   root_path: Text
   project: ProjectConfig
@@ -127,6 +145,7 @@ struct Manifest
   partitions: Map(Text, PartitionDef)
   assets: List(AssetDef)
   sensors: List(SensorDef)
+  metrics: List(MetricDef)
   discovered_secret_vars: List(Text)
 end
 
@@ -563,6 +582,125 @@ fn parent_dir(path: Text) : Text
   if segs.size <= 1: "." else: segs.take(segs.size - 1).join("/")
 end
 
+fn valid_sql_ident?(raw: Text) : Bool
+  s = raw.trim
+  return false if s.empty?
+  var idx = 0
+  for ch in s.chars
+    if idx == 0
+      return false if not (ch.ascii_letter? or ch == '_')
+    else
+      return false if not (ch.ascii_letter? or ch.ascii_digit? or ch == '_')
+    end
+    idx += 1
+  end
+  true
+end
+
+fn parse_metrics(doc: Map(Text, Json), assets: List(AssetDef)) : Result(List(MetricDef), ConfigError)
+  by_asset = assets.map(fn(a) (a.key, a) end).to_map
+  var out = []
+  for (mkey, mval) in Toml.obj_table(doc, "metric").entries
+    case mval
+      Json.Object(tbl):
+        asset_key = (Toml.obj_str(tbl, "asset") or "").trim
+        asset_def = try (by_asset.get(asset_key)).or_fail(
+          ValidationError(reason: "metric '#{mkey}' references unknown asset '#{asset_key}'")
+        )
+        measure = (Toml.obj_str(tbl, "measure") or "count").trim.ascii_lowercase
+        if not ["count", "count_distinct", "sum", "avg", "min", "max", "expr"].contains?(measure)
+          return Error(
+            ValidationError(reason: "metric '#{mkey}' has unknown measure '#{measure}'")
+          )
+        end
+        col_opt = case Toml.obj_str(tbl, "column")
+          Some(c) if not c.trim.empty?: Some(c.trim)
+          Some(_) | None: None
+        end
+        expr_opt = case Toml.obj_str(tbl, "expr")
+          Some(ex) if not ex.trim.empty?: Some(ex.trim)
+          Some(_) | None: None
+        end
+        if ["count_distinct", "sum", "avg", "min", "max"].contains?(measure) and col_opt is None
+          return Error(
+            ValidationError(reason: "metric '#{mkey}' measure '#{measure}' requires non-empty column")
+          )
+        end
+        if measure == "expr" and expr_opt is None
+          return Error(ValidationError(reason: "metric '#{mkey}' measure 'expr' requires expr"))
+        end
+        case col_opt
+          Some(c):
+            if not valid_sql_ident?(c)
+              return Error(
+                ValidationError(reason: "metric '#{mkey}' has invalid SQL identifier column '#{c}'")
+              )
+            end
+          None: Unit
+        end
+        td_opt = case Toml.obj_str(tbl, "time_dimension")
+          Some(td) if not td.trim.empty?:
+            if not valid_sql_ident?(td)
+              return Error(
+                ValidationError(
+                  reason: "metric '#{mkey}' has invalid SQL identifier time_dimension '#{td}'"
+                )
+              )
+            end
+            Some(td.trim)
+          Some(_) | None: None
+        end
+        dims = Toml.obj_str_list(tbl, "dimensions").map(fn(d) d.trim end).filter(
+          fn(d) not d.empty? end
+        ).unique
+        for d in dims
+          if not valid_sql_ident?(d)
+            return Error(
+              ValidationError(reason: "metric '#{mkey}' has invalid SQL identifier dimension '#{d}'")
+            )
+          end
+        end
+        fmt = (Toml.obj_str(tbl, "format") or "number").trim.ascii_lowercase
+        if not ["number", "percent", "currency", "decimal"].contains?(fmt)
+          return Error(
+            ValidationError(reason: "metric '#{mkey}' has unsupported format '#{fmt}'")
+          )
+        end
+        min_gs_raw = Toml.obj_int(tbl, "min_group_size") or 0
+        min_gs = if min_gs_raw < 0: 0 else: min_gs_raw
+        lbl = case Toml.obj_str(tbl, "label")
+          Some(l) if not l.trim.empty?: l.trim
+          Some(_) | None: mkey
+        end
+        own = case Toml.obj_str(tbl, "owner")
+          Some(o) if not o.trim.empty?: o.trim
+          Some(_) | None: asset_def.owner
+        end
+        ptags = Toml.obj_str_list(tbl, "privacy_tags")
+        out = out.append(
+          MetricDef(
+            key: mkey,
+            asset: asset_key,
+            label: lbl,
+            description: (Toml.obj_str(tbl, "description") or "").trim,
+            measure: measure,
+            column: col_opt,
+            expr: expr_opt,
+            format: fmt,
+            dimensions: dims,
+            time_dimension: td_opt,
+            min_group_size: min_gs,
+            privacy_tags: ptags,
+            certified: Toml.obj_bool(tbl, "certified") or true,
+            owner: own
+          )
+        )
+      Json.Null | Json.Boolean(_) | Json.Number(_) | Json.String(_) | Json.Array(_): Unit
+    end
+  end
+  Ok(out.sort_by(fn(mt) mt.key end))
+end
+
 ## Parses a single TOML string directly (primarily for unit tests and in-memory manifests).
 fn parse_manifest_text(src: Text, host_env: Env) : Result(Manifest, ConfigError)
   doc = try Toml.parse(src).map_error(fn(e) TomlSyntaxError(path: "danaflow.toml", error: e) end)
@@ -619,14 +757,17 @@ fn parse_manifest_text(src: Text, host_env: Env) : Result(Manifest, ConfigError)
     end
   end
 
+  sorted_assets = assets.sort_by(fn(a) a.key end)
+  metrics = try parse_metrics(doc, sorted_assets)
   Ok(
     Manifest(
       root_path: "danaflow.toml",
       project: proj,
       envs: envs,
       partitions: parts,
-      assets: assets.sort_by(fn(a) a.key end),
+      assets: sorted_assets,
       sensors: parse_sensors(doc),
+      metrics: metrics,
       discovered_secret_vars: discovered.unique
     )
   )
@@ -658,6 +799,7 @@ fn load_manifest(rf: ReadFiles, toml_path: Text, host_env: Env) : Result(Manifes
       partitions: m.partitions,
       assets: m.assets,
       sensors: m.sensors,
+      metrics: m.metrics,
       discovered_secret_vars: m.discovered_secret_vars
     )
   )
@@ -901,4 +1043,65 @@ test "load_manifest handles includes, env expansion, runkeel/dbt import, and sca
   end
   assert dconv.contains?("[asset.stg_users]")
   assert dconv.contains?("materialization = \"table\"")
+
+  # Metric validation & rejection tests
+  m_with_metrics = case parse_manifest_text(
+    """
+    [project]
+    name = "metrics-test"
+
+    [asset.stg_enroll]
+    sql = "sql/stg_enroll.sql"
+    owner = "ir-team"
+
+    [metric.avg_gpa]
+    asset = "stg_enroll"
+    label = "Average GPA"
+    measure = "avg"
+    column = "gpa"
+    format = "decimal"
+    dimensions = ["term", "department"]
+    time_dimension = "term"
+    min_group_size = 10
+    privacy_tags = ["ferpa"]
+    """,
+    Env.of({})
+  )
+    Ok(v): v
+    Error(_): stop "metric manifest"
+  end
+  assert m_with_metrics.metrics.size == 1
+  mt = m_with_metrics.metrics.first or stop "mt"
+  assert mt.key == "avg_gpa"
+  assert mt.min_group_size == 10
+  assert mt.owner == "ir-team"
+
+  bad_asset = parse_manifest_text(
+    """
+    [project]
+    name = "bad"
+    [asset.a]
+    cmd = "true"
+    [metric.m]
+    asset = "missing"
+    measure = "count"
+    """,
+    Env.of({})
+  )
+  assert bad_asset is Error(_)
+
+  bad_dim = parse_manifest_text(
+    """
+    [project]
+    name = "bad2"
+    [asset.a]
+    cmd = "true"
+    [metric.m]
+    asset = "a"
+    measure = "count"
+    dimensions = ["term; DROP TABLE a"]
+    """,
+    Env.of({})
+  )
+  assert bad_dim is Error(_)
 end

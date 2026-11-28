@@ -50,7 +50,10 @@ rollback_virtual_env,
 toggle_schedule,
 mark_schedule_fired,
 record_alert,
-ensure_admin_user
+ensure_admin_user,
+list_dashboards,
+save_dashboard_card,
+delete_dashboard_card
 
 use Arvo.Modb.Search
 use Engine.Cron
@@ -71,6 +74,7 @@ use Store.Schema{
   AssetRecord,
   AuditItem,
   CheckRecord,
+  DashboardCardRecord,
   ObservationRecord,
   PartitionStateRecord,
   RunRecord,
@@ -88,6 +92,7 @@ use Store.Schema{
   assets_table,
   check_results_table,
   counters_table,
+  dashboards_table,
   ledger_schema,
   obs_key,
   observations_table,
@@ -2746,6 +2751,144 @@ fn ensure_admin_user(
   )
 end
 
+## Lists saved governed BI dashboard cards newest first (`ReadFiles`-only).
+fn list_dashboards(rf: ReadFiles, path: Text) : Result(List(DashboardCardRecord), StoreError)
+  return Ok([]) if not rf.exists?(path)
+  rows = try Ledger.read_locked(
+    rf,
+    path,
+    ledger_schema(),
+    map_ledger,
+    fn(db)
+      pairs = try Table.all(Ledger.store(db), dashboards_table()).map_error(map_table)
+      Ok(pairs.map(fn(p) p.1 end))
+    end
+  )
+  Ok(rows.sort_by_desc(fn(d) d.created_at end))
+end
+
+## Persists a governed BI dashboard card into MoDB with audit provenance.
+fn save_dashboard_card(
+  files: Files,
+  path: Text,
+  clock: Clock,
+  rng: SecureRandom,
+  title: Text,
+  metric_key: Text,
+  dimensions: List(Text),
+  filters_json: Text,
+  chart_type: Text,
+  limit: Int,
+  principal: Text
+) : Result(DashboardCardRecord, StoreError)
+  clean_title = title.trim
+  clean_metric = metric_key.trim
+  return Error(Schema.StoreBadInput(reason: "dashboard title is required")) if clean_title.empty?
+  return Error(Schema.StoreBadInput(reason: "metric_key is required")) if clean_metric.empty?
+  clean_chart = if ["bar", "line", "kpi", "table"].contains?(chart_type.trim.ascii_lowercase)
+    chart_type.trim.ascii_lowercase
+  else
+    "bar"
+  end
+  safe_lim = if limit <= 0
+    100
+  else if limit > 500
+    500
+  else
+    limit
+  end
+  filters_txt = if filters_json.trim.empty?: "[]" else: filters_json.trim
+  now = clock.now
+  suffix = rng.bytes(3).to_hex
+
+  Ledger.locked(
+    files,
+    path,
+    ledger_schema(),
+    now,
+    map_ledger,
+    fn(db)
+      seq = (try Table.get(Ledger.store(db), counters_table(), "next_dash_seq").map_error(map_table)) or
+        1
+      rec = DashboardCardRecord(
+        id: "dash_#{pad_seq6(seq)}_#{suffix}",
+        title: clean_title,
+        metric_key: clean_metric,
+        dimensions: dimensions.map(fn(d) d.trim end).filter(fn(d) not d.empty? end).unique,
+        filters_json: filters_txt,
+        chart_type: clean_chart,
+        limit: safe_lim,
+        created_by: principal,
+        created_at: now.to_text
+      )
+      meta = Ledger.WriteMeta(
+        principal: principal,
+        action: "dashboard.save",
+        reason: "save dashboard card '#{clean_title}' (#{clean_metric})",
+        at: now
+      )
+      (_db2, out) = try Ledger.transact(
+        db,
+        meta,
+        "save dashboard '#{clean_title}' for metric '#{clean_metric}'",
+        Json.Object({"id": Json.String(rec.id), "metric_key": Json.String(clean_metric)}),
+        map_ledger,
+        fn(tx)
+          t1 = try Table.put(tx, dashboards_table(), rec.id, rec).map_error(map_table)
+          t2 = try Table.put(t1, counters_table(), "next_dash_seq", seq + 1).map_error(map_table)
+          Ok((t2, rec))
+        end
+      )
+      Ok(out)
+    end
+  )
+end
+
+## Deletes a saved governed BI dashboard card by ID.
+fn delete_dashboard_card(
+  files: Files,
+  path: Text,
+  clock: Clock,
+  id: Text,
+  principal: Text
+) : Result(Bool, StoreError)
+  return Ok(false) if not files.read_only.exists?(path)
+  clean_id = id.trim
+  now = clock.now
+  Ledger.locked(
+    files,
+    path,
+    ledger_schema(),
+    now,
+    map_ledger,
+    fn(db)
+      existing = try Table.get(Ledger.store(db), dashboards_table(), clean_id).map_error(map_table)
+      case existing
+        None: return Ok(false)
+        Some(rec):
+          meta = Ledger.WriteMeta(
+            principal: principal,
+            action: "dashboard.delete",
+            reason: "delete dashboard '#{rec.title}'",
+            at: now
+          )
+          (_db2, deleted) = try Ledger.transact(
+            db,
+            meta,
+            "delete dashboard '#{rec.id}'",
+            Json.Object({"id": Json.String(rec.id)}),
+            map_ledger,
+            fn(tx)
+              t1 = try Table.delete(tx, dashboards_table(), clean_id).map_error(map_table)
+              Ok((t1, true))
+            end
+          )
+          Ok(deleted)
+      end
+    end
+  )
+end
+
 fn must_ok_cp(res: Result(T, StoreError)) : T
   case res
     Ok(v): v
@@ -2846,6 +2989,16 @@ test "ControlPlane sync, wave claim/complete, crash recovery, Virtual Env rollba
   assert proof.bool_at("ledger_verified") == Some(true)
   hits = must_ok_cp(search_control_plane(files.read_only, dbp, "raw", 10))
   assert not hits.empty?
+
+  # Governed BI dashboard card persistence & deletion
+  card = must_ok_cp(
+    save_dashboard_card(files, dbp, clock, rng, "GPA by Term", "avg_gpa", ["term"], "[]", "bar", 50, "admin")
+  )
+  listed = must_ok_cp(list_dashboards(files.read_only, dbp))
+  assert listed.size == 1
+  assert (listed.first or stop "card").title == "GPA by Term"
+  assert must_ok_cp(delete_dashboard_card(files, dbp, clock, card.id, "admin"))
+  assert must_ok_cp(list_dashboards(files.read_only, dbp)).empty?
 end
 
 test "ControlPlane sync_manifest is idempotent, preserves cached introspection, and snapshots match"

@@ -5,6 +5,7 @@ import AssetDetail from "../pages/AssetDetail";
 import AssetGraph from "../pages/AssetGraph";
 import GovernanceAudit from "../pages/GovernanceAudit";
 import Login from "../pages/Login";
+import MetricsStudio from "../pages/MetricsStudio";
 import RunsTimeline from "../pages/RunsTimeline";
 import SchedulesSensors from "../pages/SchedulesSensors";
 import type {
@@ -12,6 +13,7 @@ import type {
   AssetGraphPageProps,
   GovernanceAuditPageProps,
   LoginPageProps,
+  MetricsStudioPageProps,
   RunsTimelinePageProps,
   SchedulesSensorsPageProps,
   SharedProps,
@@ -337,5 +339,125 @@ describe("DanaFlow Inertia pages", () => {
     };
     render(<Login {...loginProps} />);
     expect(screen.getByText("Sign in")).toBeTruthy();
+  });
+
+  it("renders MetricsStudio, executes governed query with suppression banner & SVG chart, toggles SQL, and saves dashboard card", async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === "/api/metrics/query" && init?.method === "POST") {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            metric_key: "avg_gpa",
+            label: "Average GPA",
+            asset_key: "stg_enrollments",
+            format: "decimal",
+            relation: "prod.stg_enrollments",
+            dialect: "postgres",
+            dimensions: ["department"],
+            min_group_size_enforced: 10,
+            suppressed_groups: 2,
+            privacy_tags: ["ferpa"],
+            certified: true,
+            compiled_sql:
+              "SELECT department, AVG(gpa) AS metric_value, COUNT(*) AS group_size FROM prod.stg_enrollments GROUP BY department HAVING COUNT(*) >= 10 ORDER BY metric_value DESC LIMIT 100;",
+            rows: [
+              { department: "Biblical Studies", metric_value: 3.68, group_size: 14 },
+              { department: "Systematic Theology", metric_value: 3.51, group_size: 12 },
+            ],
+          }),
+        } as Response;
+      }
+      if (url === "/api/dashboards" && init?.method === "POST") {
+        const body = JSON.parse(String(init.body ?? "{}")) as {
+          title: string;
+          metric_key: string;
+          dimensions: string[];
+          chart_type: string;
+          limit: number;
+        };
+        return {
+          ok: true,
+          status: 201,
+          json: async () => ({
+            card: {
+              id: "dash_000001_ab12ef",
+              title: body.title,
+              metric_key: body.metric_key,
+              dimensions: body.dimensions,
+              filters_json: "[]",
+              chart_type: body.chart_type,
+              limit: body.limit,
+              created_by: "admin@danaflow.local",
+              created_at: "2026-11-28T23:00:00Z",
+            },
+          }),
+        } as Response;
+      }
+      return { ok: true, status: 200, json: async () => ({}) } as Response;
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const metricsProps: MetricsStudioPageProps = {
+      ...sharedBase,
+      project_name: "academy-lake",
+      active_env: "prod",
+      policy_min_group_size: 10,
+      danabook_url: "http://127.0.0.1:8080/",
+      metrics: [
+        {
+          key: "avg_gpa",
+          label: "Average GPA",
+          asset: "stg_enrollments",
+          measure: "avg",
+          format: "decimal",
+          dimensions: ["department", "term"],
+          time_dimension: "term",
+          min_group_size: 5,
+          effective_min_group_size: 10,
+          privacy_tags: ["ferpa"],
+          certified: true,
+        },
+      ],
+      dashboards: [],
+      virtual_envs: [],
+    };
+
+    render(<MetricsStudio {...metricsProps} />);
+    expect(screen.getByText("Governed Metrics & BI Studio")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Run Governed Query" }));
+
+    await waitFor(() => {
+      expect(screen.getByTestId("suppression-banner")).toBeTruthy();
+    });
+    expect(screen.getByTestId("suppression-banner").textContent).toContain("2 cohort(s) suppressed");
+    expect(screen.getByRole("img", { name: /governed bar chart/i })).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Show Compiled SQL" }));
+    expect(screen.getByText(/SELECT department, AVG\(gpa\) AS metric_value/)).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Line" }));
+    expect(screen.getByRole("img", { name: /governed line chart/i })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "KPI" }));
+    expect(screen.getByText("Governance Summary")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Table" }));
+    expect(screen.getByText("Biblical Studies")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Bar" }));
+
+    fireEvent.change(screen.getByLabelText("Dashboard card title"), {
+      target: { value: "Dean GPA Overview" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save Card" }));
+
+    await waitFor(() => {
+      expect(screen.getByText("Dean GPA Overview")).toBeTruthy();
+    });
+    expect(
+      fetchMock.mock.calls.some(
+        ([url, init]) => String(url) === "/api/dashboards" && (init as RequestInit)?.method === "POST",
+      ),
+    ).toBe(true);
   });
 });
