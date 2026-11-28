@@ -1,3 +1,11 @@
+FROM node:22-slim AS frontend-builder
+
+WORKDIR /build/frontend
+COPY frontend/package.json frontend/package-lock.json ./
+RUN npm ci --no-audit --no-fund
+COPY frontend/ ./
+RUN npm run build
+
 FROM debian:bookworm-slim AS runtime
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -9,11 +17,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     postgresql-client \
     && rm -rf /var/lib/apt/lists/*
 
-# Note: In CI / Docker release builds, copy prebuilt mo, dana, sqlkeel, datakeel,
-# and compiled Node frontend public/ bundle into /usr/local/bin & /app.
+# Note: In CI / Render builds, bake prebuilt mo, dana, sqlkeel, auditkeel, driftkeel,
+# evalkeel, and scorekeel binaries into /usr/local/bin before deployment.
 WORKDIR /app
 
 COPY . /app
+COPY --from=frontend-builder /build/public /app/public
 
 ENV PATH="/app/bin:/usr/local/bin:${PATH}" \
     DANAFLOW_ROOT="/app" \
@@ -23,7 +32,7 @@ ENV PATH="/app/bin:/usr/local/bin:${PATH}" \
     DANAFLOW_DB_PATH="/var/data/danaflow.modb" \
     PORT="8095"
 
-RUN chmod +x /app/bin/danaflow
+RUN chmod +x /app/bin/danaflow /app/bin/danaflow-runner.py /app/bin/danaflow-pg.py
 
 EXPOSE 8095
 

@@ -7,12 +7,17 @@ type WorldMeta = RunsTimelineProps["worlds"][number];
 
 interface DiffRow {
   asset_key: string;
+  mode?: string;
   before_rows?: number | null;
   after_rows?: number | null;
   delta_rows?: number | null;
+  before_columns?: string[];
+  after_columns?: string[];
   added_columns?: string[];
   removed_columns?: string[];
-  notes?: string;
+  fanout_warning?: boolean;
+  notes?: string | string[];
+  dry_run_stdout?: string[];
 }
 
 interface StageDiffDrawerProps {
@@ -148,28 +153,72 @@ export default function StageDiffDrawer({ world, onClose }: StageDiffDrawerProps
             No tabular diff entries recorded; inspect physical tables bound in this world before promoting.
           </div>
         ) : (
-          diffs.map((d, idx) => (
-            <div key={`${d.asset_key}-${idx}`} className="rounded-xl border border-slate-800 bg-[#0e151e] p-3">
-              <div className="flex items-center justify-between gap-2">
-                <span className="font-mono text-xs font-semibold text-white">{d.asset_key}</span>
-                {d.delta_rows != null ? (
-                  <span
-                    className={`rounded px-2 py-0.5 font-mono text-[11px] ${
-                      d.delta_rows >= 0
-                        ? "bg-emerald-950 text-emerald-300"
-                        : "bg-amber-950 text-amber-300"
-                    }`}
-                  >
-                    {d.delta_rows >= 0 ? `+${d.delta_rows}` : d.delta_rows} rows
-                  </span>
+          diffs.map((d, idx) => {
+            const notesList = Array.isArray(d.notes) ? d.notes : d.notes ? [d.notes] : [];
+            const addedCols = d.added_columns ?? [];
+            const removedCols = d.removed_columns ?? [];
+            const dryLines = d.dry_run_stdout ?? [];
+            return (
+              <div key={`${d.asset_key}-${idx}`} className="rounded-xl border border-slate-800 bg-[#0e151e] p-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <span className="font-mono text-xs font-semibold text-white">{d.asset_key}</span>
+                    {d.fanout_warning ? (
+                      <span className="rounded border border-rose-700/70 bg-rose-950/70 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-rose-200">
+                        FANOUT WARNING
+                      </span>
+                    ) : null}
+                  </div>
+                  {d.delta_rows != null ? (
+                    <span
+                      className={`rounded px-2 py-0.5 font-mono text-[11px] ${
+                        d.delta_rows >= 0
+                          ? "bg-emerald-950 text-emerald-300"
+                          : "bg-amber-950 text-amber-300"
+                      }`}
+                    >
+                      {d.delta_rows >= 0 ? `+${d.delta_rows}` : d.delta_rows} rows
+                    </span>
+                  ) : null}
+                </div>
+                <div className="mt-1 font-mono text-[11px] text-slate-400">
+                  before: {d.before_rows ?? "n/a"} · after: {d.after_rows ?? "n/a"}
+                </div>
+                {(addedCols.length > 0 || removedCols.length > 0) ? (
+                  <div className="mt-2 flex flex-wrap gap-1.5">
+                    {addedCols.map((c) => (
+                      <span
+                        key={`add-${c}`}
+                        className="rounded border border-emerald-700/60 bg-emerald-950/50 px-1.5 py-0.5 font-mono text-[10px] text-emerald-300"
+                      >
+                        +{c}
+                      </span>
+                    ))}
+                    {removedCols.map((c) => (
+                      <span
+                        key={`rem-${c}`}
+                        className="rounded border border-rose-700/60 bg-rose-950/50 px-1.5 py-0.5 font-mono text-[10px] text-rose-300"
+                      >
+                        -{c}
+                      </span>
+                    ))}
+                  </div>
+                ) : null}
+                {notesList.length > 0 ? (
+                  <ul className="mt-1.5 space-y-0.5 text-xs text-slate-300">
+                    {notesList.map((n, ni) => (
+                      <li key={ni}>{n}</li>
+                    ))}
+                  </ul>
+                ) : null}
+                {dryLines.length > 0 ? (
+                  <pre className="mt-2 max-h-28 overflow-auto rounded border border-slate-800 bg-slate-950 p-2 font-mono text-[11px] text-sky-200">
+                    {dryLines.join("\n")}
+                  </pre>
                 ) : null}
               </div>
-              <div className="mt-1 font-mono text-[11px] text-slate-400">
-                before: {d.before_rows ?? "n/a"} · after: {d.after_rows ?? "n/a"}
-              </div>
-              {d.notes ? <p className="mt-1 text-xs text-slate-300">{d.notes}</p> : null}
-            </div>
-          ))
+            );
+          })
         )}
       </div>
 
@@ -195,7 +244,12 @@ export default function StageDiffDrawer({ world, onClose }: StageDiffDrawerProps
           </button>
           <button
             type="button"
-            disabled={busy || world.status === "promoted" || world.status === "dropped"}
+            disabled={
+              busy ||
+              world.status === "landed" ||
+              world.status === "promoted" ||
+              world.status === "dropped"
+            }
             onClick={() => void promoteWorld()}
             className="rounded-lg bg-emerald-500 px-3.5 py-1.5 text-xs font-semibold text-slate-950 hover:bg-emerald-400 disabled:opacity-40"
           >

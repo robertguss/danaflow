@@ -155,9 +155,27 @@ describe("DanaFlow Inertia pages", () => {
       asset: sampleAsset,
       checks: [],
       columns: [{ name: "student_id", schema_name: "Stg", tags: ["pii"], ty: "Text" }],
-      danabook_url: null,
+      danabook_url: "http://127.0.0.1:8080/",
       edges: [],
-      observations: [],
+      observations: [
+        {
+          advisory_alerts: [],
+          artifacts: [],
+          asset_key: "stg_enrollments",
+          blocking_alerts: [],
+          drift_psi_txt: "0.281",
+          duration_ms: 42,
+          key: "obs_1",
+          null_rate_pct: 0,
+          partition_key: null,
+          quarantine_rows: 0,
+          recorded_at: "2026-11-28T00:00:00Z",
+          row_count: 120,
+          run_id: "run_000001",
+          schema_hash: "abc123",
+          seq: 1,
+        },
+      ],
       partition_keys_defined: ["2026SP", "2026FA"],
       partitions: [
         {
@@ -175,6 +193,12 @@ describe("DanaFlow Inertia pages", () => {
     };
 
     render(<AssetDetail {...props} />);
+    expect(screen.getByText("PSI 0.281")).toBeTruthy();
+    const dbLink = screen.getByText("Open in DanaBook") as HTMLAnchorElement;
+    expect(dbLink.getAttribute("href")).toContain(
+      "http://127.0.0.1:8080/explorer?asset=stg_enrollments",
+    );
+    expect(dbLink.getAttribute("href")).toContain("from=danaflow");
     fireEvent.click(screen.getByText("Select Missing"));
     fireEvent.click(screen.getByText("Backfill Selected (1)"));
     await waitFor(() => {
@@ -188,7 +212,20 @@ describe("DanaFlow Inertia pages", () => {
   it("renders RunsTimeline, opens StageDiffDrawer, and triggers Promote to prod", async () => {
     const fetchMock = vi.fn().mockResolvedValue({
       ok: true,
-      json: async () => ({ diffs: [{ asset_key: "stg_enrollments", delta_rows: 7 }] }),
+      json: async () => ({
+        diffs: [
+          {
+            asset_key: "stg_enrollments",
+            before_rows: 45,
+            after_rows: 60,
+            delta_rows: 15,
+            added_columns: ["risk_band"],
+            removed_columns: ["legacy_flag"],
+            fanout_warning: true,
+            notes: ["row count surged +33% (45 -> 60)"],
+          },
+        ],
+      }),
     });
     vi.stubGlobal("fetch", fetchMock);
 
@@ -217,13 +254,25 @@ describe("DanaFlow Inertia pages", () => {
       selected_run: null,
       steps: [],
       virtual_envs: [],
-      worlds: [sampleWorld],
+      worlds: [
+        sampleWorld,
+        {
+          ...sampleWorld,
+          world_id: "wld_landed_2",
+          label: "Already landed world",
+          status: "landed",
+        },
+      ],
     };
 
     render(<RunsTimeline {...props} />);
     fireEvent.click(screen.getByText("wld_stage_1"));
     await waitFor(() => {
       expect(screen.getByRole("dialog", { name: "Stage World Diff Inspector" })).toBeTruthy();
+      expect(screen.getByText("FANOUT WARNING")).toBeTruthy();
+      expect(screen.getByText("+risk_band")).toBeTruthy();
+      expect(screen.getByText("-legacy_flag")).toBeTruthy();
+      expect(screen.getByText("row count surged +33% (45 -> 60)")).toBeTruthy();
     });
 
     fireEvent.click(screen.getByText("Promote to prod"));
@@ -232,6 +281,13 @@ describe("DanaFlow Inertia pages", () => {
         "/api/worlds/wld_stage_1/promote",
         expect.objectContaining({ method: "POST" }),
       );
+    });
+
+    fireEvent.click(screen.getByText("Close"));
+    fireEvent.click(screen.getByText("wld_landed_2"));
+    await waitFor(() => {
+      const promoteBtn = screen.getByText("Promote to prod") as HTMLButtonElement;
+      expect(promoteBtn.disabled).toBe(true);
     });
   });
 

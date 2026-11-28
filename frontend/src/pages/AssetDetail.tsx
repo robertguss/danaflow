@@ -23,6 +23,7 @@ export default function AssetDetail(props: AssetDetailPageProps) {
     column: string;
     impacted_assets: string[];
     impacted_columns: string[];
+    tags: string[];
   } | null>(null);
 
   const rowSeries = [...props.observations]
@@ -31,6 +32,19 @@ export default function AssetDetail(props: AssetDetailPageProps) {
     .filter((v): v is number => typeof v === "number");
   const durSeries = [...props.observations].reverse().map((o) => o.duration_ms);
   const latestObs = props.observations[0] ?? null;
+  const danabookHref = props.danabook_url
+    ? `${props.danabook_url.replace(/\/+$/, "")}/explorer?asset=${encodeURIComponent(asset.key)}&source=${encodeURIComponent(asset.source_path)}&fp=${encodeURIComponent(asset.fp8)}&from=danaflow`
+    : null;
+  const rowBadge =
+    latestObs && latestObs.blocking_alerts.length > 0
+      ? latestObs.drift_psi_txt
+        ? `ANOMALY ALERT · PSI ${latestObs.drift_psi_txt}`
+        : "ANOMALY ALERT"
+      : latestObs?.drift_psi_txt
+        ? `PSI ${latestObs.drift_psi_txt}`
+        : asset.k_anonymity_cleared
+          ? "k-anon cleared"
+          : null;
 
   async function runAsset(stage: boolean) {
     setBusy(true);
@@ -73,12 +87,36 @@ export default function AssetDetail(props: AssetDetailPageProps) {
     const res = await fetch(`/api/lineage/column?${qs.toString()}`);
     if (res.ok) {
       const data = (await res.json()) as {
-        blast_radius?: { impacted_assets?: string[]; impacted_columns?: string[] };
+        blast_radius?: {
+          impacted_assets?: string[];
+          impacted_columns?: string[];
+          upstream?: { from_asset: string; from_column: string }[];
+          downstream?: { to_asset: string; to_column: string }[];
+          tags?: string[];
+        };
       };
+      const br = data.blast_radius;
+      const derivedAssets = Array.from(
+        new Set([
+          asset.key,
+          ...(br?.upstream ?? []).map((e) => e.from_asset),
+          ...(br?.downstream ?? []).map((e) => e.to_asset),
+        ]),
+      );
+      const derivedCols = Array.from(
+        new Set([
+          `${asset.key}.${colName}`,
+          ...(br?.upstream ?? []).map((e) => `${e.from_asset}.${e.from_column}`),
+          ...(br?.downstream ?? []).map((e) => `${e.to_asset}.${e.to_column}`),
+        ]),
+      );
       setBlastResult({
         column: colName,
-        impacted_assets: data.blast_radius?.impacted_assets ?? [asset.key],
-        impacted_columns: data.blast_radius?.impacted_columns ?? [`${asset.key}.${colName}`],
+        impacted_assets:
+          br?.impacted_assets && br.impacted_assets.length > 0 ? br.impacted_assets : derivedAssets,
+        impacted_columns:
+          br?.impacted_columns && br.impacted_columns.length > 0 ? br.impacted_columns : derivedCols,
+        tags: br?.tags ?? [],
       });
     }
   }
@@ -98,9 +136,9 @@ export default function AssetDetail(props: AssetDetailPageProps) {
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            {props.danabook_url ? (
+            {danabookHref ? (
               <a
-                href={props.danabook_url}
+                href={danabookHref}
                 target="_blank"
                 rel="noreferrer"
                 className="rounded-lg border border-slate-700 px-3 py-2 text-xs text-slate-200 hover:bg-slate-800"
@@ -139,13 +177,7 @@ export default function AssetDetail(props: AssetDetailPageProps) {
             subtitle="Guardrail & rolling median anomaly window"
             points={rowSeries}
             accent="emerald"
-            latestBadge={
-              latestObs && latestObs.blocking_alerts.length > 0
-                ? "ANOMALY ALERT"
-                : asset.k_anonymity_cleared
-                  ? "k-anon cleared"
-                  : null
-            }
+            latestBadge={rowBadge}
           />
           <SparklineCard
             title="Step Duration Telemetry"
@@ -224,10 +256,20 @@ export default function AssetDetail(props: AssetDetailPageProps) {
           </div>
 
           {blastResult ? (
-            <div className="mt-3 rounded-lg border border-amber-700/50 bg-amber-950/25 p-3 text-xs text-amber-100">
-              Impact for <code className="font-semibold">{blastResult.column}</code>: assets{" "}
-              <code className="text-amber-300">{blastResult.impacted_assets.join(" -> ")}</code> ·
-              columns <code>{blastResult.impacted_columns.join(", ")}</code>
+            <div className="mt-3 flex flex-wrap items-center gap-2 rounded-lg border border-amber-700/50 bg-amber-950/25 p-3 text-xs text-amber-100">
+              <span>
+                Impact for <code className="font-semibold">{blastResult.column}</code>: assets{" "}
+                <code className="text-amber-300">{blastResult.impacted_assets.join(" -> ")}</code> ·
+                columns <code>{blastResult.impacted_columns.join(", ")}</code>
+              </span>
+              {blastResult.tags.map((t) => (
+                <span
+                  key={t}
+                  className="rounded border border-rose-700/60 bg-rose-950/50 px-1.5 py-0.5 font-mono text-[10px] text-rose-200"
+                >
+                  [{t}]
+                </span>
+              ))}
             </div>
           ) : null}
 

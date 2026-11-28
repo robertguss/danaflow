@@ -3,10 +3,12 @@
 **Asset-oriented Data Orchestrator, Typed Modeling Engine (dbt / SQLMesh replacement), Speculative Data-Diff & Privacy Control Plane** uniting **Mo**, **Arvo**, **MoDB**, **Dana**, and the **Keel Data Stack**.
 
 - **Zero Two-DAG Hell:** Orchestrate typed `.dana` models, pure `.sql` models (verified statically by `sqlkeel`), Keel CLIs (`fetchkeel`, `dapkeel`, `datakeel`, `loadkeel`, `feakeel`, `scorekeel`, `driftkeel`, `auditkeel`, `maskkeel`), Python (`uv`), and shell commands from one `danaflow.toml`.
-- **Virtual Data Environments & 1-Click Rollback:** Physical tables are content-addressed (`__<fp8>`). Environments (`prod`, `dev`, `pr_*`) swap views atomically in transactions with zero copied data for unchanged upstreams.
-- **Speculative Stage Runs & Before/After Data Diffs:** Preview changes with `--stage` (`dana dry-run --json`, shadow table diffs, and `MoDB Speculative Worlds`) before touching production.
-- **Column-Level & `[pii]`/`[ferpa]` Privacy Lineage:** Combines `dana explain` sensitivity provenance with `sqlkeel lineage` column graphs in one open-source control plane.
-- **Zero-Ops Single Binary (`50 MB` RAM) → Laptop to Render:** Runs locally via `bin/danaflow dev` (zero login friction, `fnox exec --` secrets) and deploys cleanly to Render with Persistent Disk, `Arvo.Auth`, crash-safe recovery, webhook/Slack alerts, and SHA-256 hash-chained `_modb_audit` Run Proof Receipts.
+- **Virtual Data Environments & 1-Click Rollback:** Physical tables are content-addressed (`df_phys.<tbl>__<fp8>` on Postgres, `df_phys_<tbl>__<fp8>` on SQLite). Environments (`prod`, `dev`, `pr_*`) swap views atomically inside transactions with zero copied data for unchanged upstreams.
+- **Zero-Dependency PostgreSQL Driver (`SCRAM-SHA-256` + TLS):** [bin/danaflow-pg.py](bin/danaflow-pg.py) implements the PostgreSQL v3 wire protocol using only Python's standard library (`exec`, `query-json`, `inspect`) so Postgres Virtual Envs, live previews, and Render Managed Postgres TLS work with zero `libpq` / `psycopg` install required.
+- **Speculative Stage Runs & Before/After Data Diffs:** Preview changes with `--stage` (`dana dry-run --json`, live baseline-vs-candidate row & schema column diffs with fan-out warnings, and `MoDB Speculative Worlds`) before touching production.
+- **Native Keel Telemetry & Drift Gates:** Captures structured PSI scores (`drift_psi_txt`) and blocking/advisory verdicts directly from `driftkeel`, `auditkeel`, and `evalkeel` JSON outputs alongside 14-run rolling-median anomaly detection.
+- **Column-Level & `[pii]`/`[ferpa]` Privacy Lineage + DanaBook Loop:** Combines `dana explain` sensitivity provenance with `sqlkeel lineage` column blast-radius graphs and 1-click **Open in DanaBook** (`DANAFLOW` -> `DANABOOK_URL/explorer?...`) deep-links.
+- **Zero-Ops Single Control Plane → Laptop to Render:** Runs locally via `bin/danaflow dev` (zero login friction, `fnox exec --` secrets) and deploys cleanly to Render with Persistent Disk, `Arvo.Auth`, crash-safe recovery, webhook/Slack alerts, and SHA-256 hash-chained `_modb_audit` Run Proof Receipts.
 - **AI-Native Operations (`POST /mcp` + `bin/danaflow mcp`):** 18 MCP tools & 4 resources for incident triage, safe speculative dry-runs, and approval proposals.
 
 ## Quickstart
@@ -25,6 +27,8 @@
 ./bin/danaflow dev examples/academy-lake/danaflow.toml --port 8095
 ```
 
-## Runtime & Sandbox Binary Requirements
+## Architecture: Confined Control Plane & Loopback Host Runner
 
-DanaFlow runs subprocesses through Mo's confined `Command` sandbox, which resolves external CLI tools (`dana`, `sqlkeel`, `datakeel`, `uv`, `fnox`, `sqlite3`, `psql`, `python3`) strictly from `~/.local/bin`, `/usr/local/bin`, `/usr/bin`, or `/bin` (or `/opt/homebrew/bin` on macOS). On Render/Docker deployments, `Dockerfile` installs toolchain binaries into `/usr/local/bin`.
+Because Mo executes its HTTP/control-plane server inside a confined sandbox (cleared env vars, restricted binary search paths, Landlock/network guardrails), `bin/danaflow` automatically starts a lightweight loopback host command runner sidecar ([bin/danaflow-runner.py](bin/danaflow-runner.py)) bound strictly to `127.0.0.1:<ephemeral>` with a per-launch 256-bit Bearer token. Subprocess execution is pinned to that loopback authority via `net.allow_hosts`, allowing real `uv`, `fnox`, `dana`, `sqlkeel`, Keel CLIs, and Postgres helpers to run with the host's real toolchain environment (pass `DANAFLOW_NO_RUNNER=1` to force direct Mo `Command.run`).
+
+Set `DANABOOK_URL` (e.g., `http://127.0.0.1:8080`) to enable context-preserving **Open in DanaBook** links directly from Asset Detail views.

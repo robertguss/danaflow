@@ -9,11 +9,52 @@ interface LineageCanvasProps {
   mermaid: string;
 }
 
+type ColumnEdge = AssetGraphProps["edges"][number];
+
 interface BlastRadius {
   asset: string;
   column: string;
   impacted_assets: string[];
   impacted_columns: string[];
+  tags: string[];
+}
+
+interface RawBlastRadius {
+  asset: string;
+  column: string;
+  impacted_assets?: string[];
+  impacted_columns?: string[];
+  upstream?: ColumnEdge[];
+  downstream?: ColumnEdge[];
+  tags?: string[];
+}
+
+function normalizeBlastRadius(raw: RawBlastRadius): BlastRadius {
+  const upstream = raw.upstream ?? [];
+  const downstream = raw.downstream ?? [];
+  const derivedAssets = Array.from(
+    new Set([
+      raw.asset,
+      ...upstream.map((e) => e.from_asset),
+      ...downstream.map((e) => e.to_asset),
+    ]),
+  );
+  const derivedCols = Array.from(
+    new Set([
+      `${raw.asset}.${raw.column}`,
+      ...upstream.map((e) => `${e.from_asset}.${e.from_column}`),
+      ...downstream.map((e) => `${e.to_asset}.${e.to_column}`),
+    ]),
+  );
+  return {
+    asset: raw.asset,
+    column: raw.column,
+    impacted_assets:
+      raw.impacted_assets && raw.impacted_assets.length > 0 ? raw.impacted_assets : derivedAssets,
+    impacted_columns:
+      raw.impacted_columns && raw.impacted_columns.length > 0 ? raw.impacted_columns : derivedCols,
+    tags: raw.tags ?? [],
+  };
 }
 
 function stalenessStyle(staleness: string): string {
@@ -86,15 +127,16 @@ export default function LineageCanvas({
       const qs = new URLSearchParams({ asset_key: assetKey, column: columnName });
       const res = await fetch(`/api/lineage/column?${qs.toString()}`);
       if (res.ok) {
-        const data = (await res.json()) as { blast_radius?: BlastRadius | null };
+        const data = (await res.json()) as { blast_radius?: RawBlastRadius | null };
         if (data.blast_radius) {
-          setBlast(data.blast_radius);
+          setBlast(normalizeBlastRadius(data.blast_radius));
         } else {
           setBlast({
             asset: assetKey,
             column: columnName,
             impacted_assets: [assetKey],
             impacted_columns: [`${assetKey}.${columnName}`],
+            tags: [],
           });
         }
       }
@@ -111,6 +153,7 @@ export default function LineageCanvas({
           ...edges.filter((e) => e.from_asset === assetKey).map((e) => e.to_asset),
         ],
         impacted_columns: [`${assetKey}.${columnName}`, ...downstream],
+        tags: [],
       });
     } finally {
       setLoadingBlast(false);
@@ -303,6 +346,18 @@ export default function LineageCanvas({
               <span className="font-mono text-slate-300">
                 Columns: {blast.impacted_columns.join(", ")}
               </span>
+              {blast.tags.length > 0 ? (
+                <span className="flex flex-wrap gap-1">
+                  {blast.tags.map((t) => (
+                    <span
+                      key={t}
+                      className="rounded border border-rose-700/60 bg-rose-950/60 px-1.5 py-0.5 font-mono text-[10px] text-rose-200"
+                    >
+                      [{t}]
+                    </span>
+                  ))}
+                </span>
+              ) : null}
             </div>
           ) : null}
         </div>

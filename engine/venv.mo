@@ -8,7 +8,8 @@ env_view_name,
 strip_sql_query,
 build_materialization_sql,
 build_promote_sql,
-build_sqlite_runner_sql
+build_sqlite_runner_sql,
+build_pg_runner_sql
 
 use Manifest.Config{MaterializationSpec}
 
@@ -129,7 +130,8 @@ fn build_materialization_sql(
   case mat
     External | View:
       if is_pg
-        stmts = stmts.append("CREATE OR REPLACE VIEW #{vname} AS #{select_sql};")
+        stmts = stmts.append("DROP VIEW IF EXISTS #{vname} CASCADE;")
+        stmts = stmts.append("CREATE VIEW #{vname} AS #{select_sql};")
       else
         stmts = stmts.append("DROP VIEW IF EXISTS #{vname};")
         stmts = stmts.append("CREATE VIEW #{vname} AS #{select_sql};")
@@ -139,7 +141,8 @@ fn build_materialization_sql(
       if is_pg
         stmts = stmts.append("DROP TABLE IF EXISTS #{phys} CASCADE;")
         stmts = stmts.append("CREATE TABLE #{phys} AS #{select_sql};")
-        stmts = stmts.append("CREATE OR REPLACE VIEW #{vname} AS SELECT * FROM #{phys};")
+        stmts = stmts.append("DROP VIEW IF EXISTS #{vname} CASCADE;")
+        stmts = stmts.append("CREATE VIEW #{vname} AS SELECT * FROM #{phys};")
       else
         stmts = stmts.append("DROP TABLE IF EXISTS #{phys};")
         stmts = stmts.append("CREATE TABLE #{phys} AS #{select_sql};")
@@ -149,16 +152,20 @@ fn build_materialization_sql(
       return (phys, stmts)
     IncrementalTime(time_column: tcol, lookback_days: lb_days, unique_key: uk_opt):
       # Ensure physical table exists, delete lookback window cleanly, and insert recomputed rows
-      stmts = stmts.append("CREATE TABLE IF NOT EXISTS #{phys} AS #{select_sql} LIMIT 0;")
       if is_pg
+        stmts = stmts.append(
+          "CREATE TABLE IF NOT EXISTS #{phys} AS SELECT * FROM (#{select_sql}) AS _df_init LIMIT 0;"
+        )
         stmts = stmts.append(
           "DELETE FROM #{phys} WHERE #{tcol} >= (SELECT COALESCE(MAX(#{tcol}), '1970-01-01'::timestamp) - INTERVAL '#{lb_days} days' FROM #{phys});"
         )
         stmts = stmts.append(
           "INSERT INTO #{phys} SELECT * FROM (#{select_sql}) src WHERE src.#{tcol} >= (SELECT COALESCE(MAX(#{tcol}), '1970-01-01'::timestamp) - INTERVAL '#{lb_days} days' FROM #{phys});"
         )
-        stmts = stmts.append("CREATE OR REPLACE VIEW #{vname} AS SELECT * FROM #{phys};")
+        stmts = stmts.append("DROP VIEW IF EXISTS #{vname} CASCADE;")
+        stmts = stmts.append("CREATE VIEW #{vname} AS SELECT * FROM #{phys};")
       else
+        stmts = stmts.append("CREATE TABLE IF NOT EXISTS #{phys} AS #{select_sql} LIMIT 0;")
         stmts = stmts.append(
           "DELETE FROM #{phys} WHERE #{tcol} >= COALESCE((SELECT datetime(MAX(#{tcol}), '-#{lb_days} days') FROM #{phys}), '1970-01-01');"
         )
@@ -174,15 +181,22 @@ fn build_materialization_sql(
       end
       return (phys, stmts)
     IncrementalKey(unique_key: uk):
-      tmp = "#{phys}__stage"
-      stmts = stmts.append("CREATE TABLE IF NOT EXISTS #{phys} AS #{select_sql} LIMIT 0;")
+      short_fp = Text.from_chars(fp8.trim.chars.take(8))
+      bare_tbl = sanitize_ident(bare_table_name(target_table))
+      tmp = if is_pg: "df_stage_#{bare_tbl}_#{short_fp}" else: "#{phys}__stage"
       if is_pg
+        stmts = stmts.append(
+          "CREATE TABLE IF NOT EXISTS #{phys} AS SELECT * FROM (#{select_sql}) AS _df_init LIMIT 0;"
+        )
         stmts = stmts.append("DROP TABLE IF EXISTS #{tmp};")
         stmts = stmts.append("CREATE TEMP TABLE #{tmp} AS #{select_sql};")
         stmts = stmts.append("DELETE FROM #{phys} USING #{tmp} WHERE #{phys}.#{uk} = #{tmp}.#{uk};")
         stmts = stmts.append("INSERT INTO #{phys} SELECT * FROM #{tmp};")
-        stmts = stmts.append("CREATE OR REPLACE VIEW #{vname} AS SELECT * FROM #{phys};")
+        stmts = stmts.append("DROP TABLE IF EXISTS #{tmp};")
+        stmts = stmts.append("DROP VIEW IF EXISTS #{vname} CASCADE;")
+        stmts = stmts.append("CREATE VIEW #{vname} AS SELECT * FROM #{phys};")
       else
+        stmts = stmts.append("CREATE TABLE IF NOT EXISTS #{phys} AS #{select_sql} LIMIT 0;")
         stmts = stmts.append("DROP TABLE IF EXISTS #{tmp};")
         stmts = stmts.append("CREATE TABLE #{tmp} AS #{select_sql};")
         stmts = stmts.append("DELETE FROM #{phys} WHERE #{uk} IN (SELECT #{uk} FROM #{tmp});")
@@ -193,7 +207,9 @@ fn build_materialization_sql(
       end
       return (phys, stmts)
     Scd2(unique_key: uk, updated_at: _):
-      tmp = "#{phys}__scd_stage"
+      short_fp = Text.from_chars(fp8.trim.chars.take(8))
+      bare_tbl = sanitize_ident(bare_table_name(target_table))
+      tmp = if is_pg: "df_scd_stage_#{bare_tbl}_#{short_fp}" else: "#{phys}__scd_stage"
       ts_lit = "'#{now_iso.replace("'", "''")}'"
       if is_pg
         stmts = stmts.append(
@@ -207,7 +223,9 @@ fn build_materialization_sql(
         stmts = stmts.append(
           "INSERT INTO #{phys} SELECT t.*, #{ts_lit}, NULL, TRUE FROM #{tmp} t;"
         )
-        stmts = stmts.append("CREATE OR REPLACE VIEW #{vname} AS SELECT * FROM #{phys} WHERE df_is_current = TRUE;")
+        stmts = stmts.append("DROP TABLE IF EXISTS #{tmp};")
+        stmts = stmts.append("DROP VIEW IF EXISTS #{vname} CASCADE;")
+        stmts = stmts.append("CREATE VIEW #{vname} AS SELECT * FROM #{phys} WHERE df_is_current = TRUE;")
       else
         stmts = stmts.append(
           "CREATE TABLE IF NOT EXISTS #{phys} AS SELECT s.*, #{ts_lit} AS df_valid_from, CAST(NULL AS TEXT) AS df_valid_to, 1 AS df_is_current FROM (#{select_sql}) s LIMIT 0;"
@@ -239,7 +257,8 @@ fn build_promote_sql(target_env: Text, bindings: List(EnvBinding), dialect: Text
   for b in bindings
     vname = env_view_name(target_env, b.target_table, dialect)
     if is_pg
-      stmts = stmts.append("CREATE OR REPLACE VIEW #{vname} AS SELECT * FROM #{b.physical_table};")
+      stmts = stmts.append("DROP VIEW IF EXISTS #{vname} CASCADE;")
+      stmts = stmts.append("CREATE VIEW #{vname} AS SELECT * FROM #{b.physical_table};")
     else
       stmts = stmts.append("DROP VIEW IF EXISTS #{vname};")
       stmts = stmts.append("CREATE VIEW #{vname} AS SELECT * FROM #{b.physical_table};")
@@ -253,6 +272,19 @@ fn build_sqlite_runner_sql(stmts: List(Text), count_target: Text) : Text
   var all = ["BEGIN IMMEDIATE;"]
   for s in stmts
     if not (s == "BEGIN IMMEDIATE;" or s == "COMMIT;")
+      all = all.append(s)
+    end
+  end
+  all = all.append("COMMIT;")
+  all = all.append("SELECT COUNT(*) FROM #{count_target};")
+  all.join("\n")
+end
+
+## Combines SQL statements into an atomic Postgres batch string ending with row-count query.
+fn build_pg_runner_sql(stmts: List(Text), count_target: Text) : Text
+  var all = ["BEGIN;"]
+  for s in stmts
+    if not (s == "BEGIN;" or s == "COMMIT;")
       all = all.append(s)
     end
   end
@@ -287,6 +319,34 @@ test "Virtual Env generates fingerprinted physical tables, SCD2 history, atomic 
     "postgres"
   ).join("\n")
   assert prom.contains?("BEGIN;")
-  assert prom.contains?("CREATE OR REPLACE VIEW prod.retention_cohorts AS SELECT * FROM df_phys_retention_cohorts__deadbeef;")
+  assert prom.contains?("DROP VIEW IF EXISTS prod.retention_cohorts CASCADE;")
+  assert prom.contains?("CREATE VIEW prod.retention_cohorts AS SELECT * FROM df_phys_retention_cohorts__deadbeef;")
   assert prom.contains?("COMMIT;")
+
+  (_inc_p, inc_stmts) = build_materialization_sql(
+    "scores",
+    "cafebabe1234",
+    "prod",
+    "postgres",
+    IncrementalKey(unique_key: "student_id"),
+    "SELECT student_id, score FROM raw_scores",
+    "2026-11-28T20:00:00Z"
+  )
+  inc_joined = inc_stmts.join("\n")
+  assert inc_joined.contains?("CREATE TEMP TABLE df_stage_scores_cafebabe AS")
+  assert not inc_joined.contains?("CREATE TEMP TABLE df_phys.")
+  assert inc_joined.contains?("DROP VIEW IF EXISTS prod.scores CASCADE;")
+
+  (_scd_p, scd_stmts) = build_materialization_sql(
+    "dim_students",
+    "11223344aabb",
+    "prod",
+    "postgres",
+    Scd2(unique_key: "student_id", updated_at: "updated_at"),
+    "SELECT student_id, gpa FROM raw_students",
+    "2026-11-28T20:00:00Z"
+  )
+  scd_joined = scd_stmts.join("\n")
+  assert scd_joined.contains?("CREATE TEMP TABLE df_scd_stage_dim_students_11223344 AS")
+  assert not scd_joined.contains?("CREATE TEMP TABLE df_phys.")
 end

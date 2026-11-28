@@ -2,6 +2,8 @@
 ## Keel CLIs, and shell/`uv` commands), check runner, anomaly evaluator, and secret scrubber.
 module Engine.Executor
 expose StepExecSummary(..),
+ParsedObservations(..),
+pg_helper_path,
 parse_meta_observations,
 execute_step,
 doctor_report,
@@ -35,6 +37,27 @@ struct StepExecSummary
   binding_opt: Option(Venv.EnvBinding)
 end
 
+struct ParsedObservations
+  row_count: Option(Int)
+  null_rate_pct: Option(Int)
+  quarantine_rows: Int
+  drift_psi_txt: Option(Text)
+  keel_blocking_alerts: List(Text)
+  keel_advisory_alerts: List(Text)
+  artifacts: List(Text)
+  meta_json: Text
+end
+
+## Resolves path to `bin/danaflow-pg.py` using `DANAFLOW_ROOT` when present.
+fn pg_helper_path(env: Env) : Text
+  root = (env.get("DANAFLOW_ROOT") or ".").trim
+  if root.empty? or root == "."
+    "bin/danaflow-pg.py"
+  else
+    "#{root}/bin/danaflow-pg.py"
+  end
+end
+
 fn sqlite_file_from_uri(uri: Text) : Option(Text)
   clean = uri.trim
   if clean.starts_with?("sqlite:///")
@@ -65,29 +88,63 @@ fn first_db_uri(dbs: Map(Text, Text), pref_name: Option(Text)) : (Text, Text)
   end
 end
 
+fn first_int_field(j: Json, keys: List(Text)) : Option(Int)
+  for k in keys
+    case j.int_at(k)
+      Some(n): return Some(n)
+      None: Unit
+    end
+  end
+  None
+end
+
+fn extract_psi_text(j: Json) : Option(Text)
+  case j
+    Json.Object(m):
+      for k in ["max_psi", "psi"]
+        case m.get(k)
+          Some(v):
+            case v
+              Json.Number(_): return Some(v.to_text)
+              Json.String(s) if not s.trim.empty?: return Some(s.trim)
+              Json.Null | Json.Boolean(_) | Json.String(_) | Json.Array(_) | Json.Object(_): Unit
+            end
+          None: Unit
+        end
+      end
+      None
+    Json.Null | Json.Boolean(_) | Json.Number(_) | Json.String(_) | Json.Array(_): None
+  end
+end
+
 fn apply_meta_json(
   j: Json,
   row_count: Option(Int),
   null_pct: Option(Int),
   quarantine: Int,
+  drift_psi: Option(Text),
+  blocking_acc: List(Text),
+  advisory_acc: List(Text),
   arts: List(Text)
-) : (Option(Int), Option(Int), Int, List(Text))
+) : (Option(Int), Option(Int), Int, Option(Text), List(Text), List(Text), List(Text))
   var rc = row_count
   var np = null_pct
   var qr = quarantine
+  var dpsi = drift_psi
+  var blk = blocking_acc
+  var adv = advisory_acc
   var out_arts = arts
   if rc is None
-    rc = case j.int_at("row_count")
-      Some(n): Some(n)
-      None:
-        case j.int_at("rows_synced")
-          Some(n2): Some(n2)
-          None: j.int_at("rows")
-        end
-    end
+    rc = first_int_field(
+      j,
+      ["row_count", "rows_synced", "rows", "current_rows", "rows_scored", "final_row_count", "n_rows"]
+    )
   end
   if np is None
     np = j.int_at("null_rate_pct")
+  end
+  if dpsi is None
+    dpsi = extract_psi_text(j)
   end
   case j.int_at("quarantine_rows")
     Some(q):
@@ -96,27 +153,50 @@ fn apply_meta_json(
       end
     None: Unit
   end
+  tool = (j.text_at("tool") or "").trim.ascii_lowercase
+  if tool == "driftkeel"
+    verdict = (j.text_at("verdict") or "").trim.ascii_lowercase
+    psi_s = dpsi or "n/a"
+    drifted_n = j.int_at("features_drifted") or 0
+    if verdict == "drift" or verdict == "fail"
+      blk = blk.append("driftkeel: verdict=#{verdict}, max_psi=#{psi_s}, features_drifted=#{drifted_n}")
+    else if verdict == "warn"
+      adv = adv.append("driftkeel: verdict=#{verdict}, max_psi=#{psi_s}")
+    end
+  else if tool == "auditkeel"
+    st = (j.text_at("status") or "").trim.ascii_lowercase
+    n_find = (j.list_at("findings") or []).size
+    if st == "fail" or st == "error"
+      blk = blk.append("auditkeel: status=#{st}, findings=#{n_find}")
+    else if st == "warn"
+      adv = adv.append("auditkeel: status=#{st}, findings=#{n_find}")
+    end
+  else if tool == "evalkeel"
+    st = (j.text_at("status") or "").trim.ascii_lowercase
+    if st == "fail"
+      blk = blk.append("evalkeel: status=#{st}")
+    else if st == "warn"
+      adv = adv.append("evalkeel: status=#{st}")
+    end
+  end
   for a in j.list_at("artifacts") or []
     case a
       Json.String(s): out_arts = out_arts.append(s)
       Json.Null | Json.Boolean(_) | Json.Number(_) | Json.Array(_) | Json.Object(_): Unit
     end
   end
-  (rc, np, qr, out_arts)
+  (rc, np, qr, dpsi, blk, adv, out_arts)
 end
 
 ## Extracts optional structured metrics from stdout JSON (`dana run --json`, Keel `--format json`)
 ## or `.meta.json` (`DANAFLOW_META_FILE`), unwrapping JSON lines embedded inside `dana --json` `stdout`.
-fn parse_meta_observations(stdout: Text, meta_text: Text) : (
-  Option(Int),
-  Option(Int),
-  Int,
-  List(Text),
-  Text
-)
+fn parse_meta_observations(stdout: Text, meta_text: Text) : ParsedObservations
   var row_count = None
   var null_pct = None
   var quarantine = 0
+  var drift_psi = None
+  var blk = []
+  var adv = []
   var arts = []
   var meta_json_out = "{}"
 
@@ -125,11 +205,14 @@ fn parse_meta_observations(stdout: Text, meta_text: Text) : (
     case Json.parse(candidate)
       Ok(j):
         meta_json_out = j.to_text
-        r1 = apply_meta_json(j, row_count, null_pct, quarantine, arts)
+        r1 = apply_meta_json(j, row_count, null_pct, quarantine, drift_psi, blk, adv, arts)
         row_count = r1.0
         null_pct = r1.1
         quarantine = r1.2
-        arts = r1.3
+        drift_psi = r1.3
+        blk = r1.4
+        adv = r1.5
+        arts = r1.6
         for line_item in j.list_at("stdout") or []
           case line_item
             Json.String(s):
@@ -137,11 +220,14 @@ fn parse_meta_observations(stdout: Text, meta_text: Text) : (
               if sub.starts_with?("{")
                 case Json.parse(sub)
                   Ok(sj):
-                    r2 = apply_meta_json(sj, row_count, null_pct, quarantine, arts)
+                    r2 = apply_meta_json(sj, row_count, null_pct, quarantine, drift_psi, blk, adv, arts)
                     row_count = r2.0
                     null_pct = r2.1
                     quarantine = r2.2
-                    arts = r2.3
+                    drift_psi = r2.3
+                    blk = r2.4
+                    adv = r2.5
+                    arts = r2.6
                   Error(_): Unit
                 end
               end
@@ -151,7 +237,16 @@ fn parse_meta_observations(stdout: Text, meta_text: Text) : (
       Error(_): Unit
     end
   end
-  (row_count, null_pct, quarantine, arts.unique, meta_json_out)
+  ParsedObservations(
+    row_count: row_count,
+    null_rate_pct: null_pct,
+    quarantine_rows: quarantine,
+    drift_psi_txt: drift_psi,
+    keel_blocking_alerts: blk.unique,
+    keel_advisory_alerts: adv.unique,
+    artifacts: arts.unique,
+    meta_json: meta_json_out
+  )
 end
 
 fn run_wrapped_command(
@@ -171,6 +266,94 @@ fn parse_last_int_line(txt: Text) : Option(Int)
   case lines.last
     Some(last_l): last_l.to_int
     None: None
+  end
+end
+
+fn parse_sqlite_pragma_cols(stdout: Text) : List(Text)
+  var cols = []
+  for raw_l in stdout.lines
+    line = raw_l.trim
+    continue if line.empty?
+    parts = line.split("|")
+    case parts.get(1)
+      Some(cname) if not cname.trim.empty?: cols = cols.append(cname.trim)
+      Some(_) | None: Unit
+    end
+  end
+  cols
+end
+
+fn inspect_relation_stats(
+  cmd: Command,
+  net: Network,
+  env: Env,
+  wrapper: List(Text),
+  uri: Text,
+  _dialect: Text,
+  target: Text
+) : (Option(Int), List(Text))
+  case sqlite_file_from_uri(uri)
+    Some(sq_path):
+      cols_res = run_wrapped_command(
+        cmd,
+        net,
+        env,
+        wrapper,
+        "sqlite3",
+        [sq_path, "PRAGMA table_info(#{target});"],
+        15
+      )
+      cols = case cols_res
+        Ok(co) if co.status == 0: parse_sqlite_pragma_cols(co.stdout)
+        Ok(_) | Error(_): []
+      end
+      return (None, []) if cols.empty?
+      cnt_res = run_wrapped_command(
+        cmd,
+        net,
+        env,
+        wrapper,
+        "sqlite3",
+        [sq_path, "SELECT COUNT(*) FROM #{target};"],
+        15
+      )
+      rc = case cnt_res
+        Ok(cr) if cr.status == 0: parse_last_int_line(cr.stdout)
+        Ok(_) | Error(_): None
+      end
+      (rc, cols)
+    None:
+      res = run_wrapped_command(
+        cmd,
+        net,
+        env,
+        wrapper,
+        "python3",
+        [pg_helper_path(env), "inspect", "--uri", uri, "--target", target],
+        20
+      )
+      case res
+        Ok(out) if out.status == 0:
+          case Json.parse(out.stdout.trim)
+            Ok(j):
+              if j.bool_at("exists") == Some(true)
+                rc = j.int_at("row_count")
+                var cols = []
+                for item in j.list_at("columns") or []
+                  case item
+                    Json.String(s): cols = cols.append(s)
+                    Json.Null | Json.Boolean(_) | Json.Number(_) | Json.Array(_) | Json.Object(_):
+                      Unit
+                  end
+                end
+                (rc, cols)
+              else
+                (None, [])
+              end
+            Error(_): (None, [])
+          end
+        Ok(_) | Error(_): (None, [])
+      end
   end
 end
 
@@ -368,14 +551,14 @@ fn execute_step(
               batch = Venv.build_sqlite_runner_sql(stmts, phys)
               run_wrapped_command(cmd, net, env, wrapper, "sqlite3", [sq_path, batch], asset.timeout_sec)
             None:
-              pg_batch = stmts.concat(["SELECT COUNT(*) FROM #{phys};"]).join("\n")
+              pg_batch = Venv.build_pg_runner_sql(stmts, phys)
               run_wrapped_command(
                 cmd,
                 net,
                 env,
                 wrapper,
-                "psql",
-                ["-v", "ON_ERROR_STOP=1", "-t", "-A", uri, "-c", pg_batch],
+                "python3",
+                [pg_helper_path(env), "exec", "--uri", uri, "--sql", pg_batch],
                 asset.timeout_sec
               )
           end
@@ -387,13 +570,38 @@ fn execute_step(
               out_stderr = out.stderr
               parsed_rows = parse_last_int_line(out.stdout)
               if is_stage? and exec_ok
+                prod_view = Venv.env_view_name(profile.virtual_env, tbl_name, dialect)
+                (live_before_rc, before_cols) = inspect_relation_stats(
+                  cmd,
+                  net,
+                  env,
+                  wrapper,
+                  uri,
+                  dialect,
+                  prod_view
+                )
+                (live_after_rc, after_cols) = inspect_relation_stats(
+                  cmd,
+                  net,
+                  env,
+                  wrapper,
+                  uri,
+                  dialect,
+                  phys
+                )
                 hist = (try ControlPlane.list_observations(files.read_only, db_path, asset.key, 5)).first
-                before_rc = case hist
-                  Some(ho): ho.row_count
-                  None: None
+                before_rc = case live_before_rc
+                  Some(_): live_before_rc
+                  None:
+                    case hist
+                      Some(ho): ho.row_count
+                      None: None
+                    end
                 end
-                after_rc = parsed_rows or 0
-                diff_opt = Some(Diff.build_table_diff_summary(asset.key, before_rc, after_rc, [], []))
+                after_rc = parsed_rows or (live_after_rc or 0)
+                diff_opt = Some(
+                  Diff.build_table_diff_summary(asset.key, before_rc, after_rc, before_cols, after_cols)
+                )
               end
             Error(ce):
               exit_code = 2
@@ -448,13 +656,10 @@ fn execute_step(
     Ok(t): t
     Error(_): ""
   end
-  (obs_rows_opt, null_pct_opt, q_rows, arts, meta_json) = parse_meta_observations(
-    out_stdout,
-    meta_file_txt
-  )
+  obs_parsed = parse_meta_observations(out_stdout, meta_file_txt)
   final_row_count = case parsed_rows
     Some(pr): Some(pr)
-    None: obs_rows_opt
+    None: obs_parsed.row_count
   end
 
   finish_t = clock.now
@@ -473,20 +678,22 @@ fn execute_step(
   anom = Anomaly.evaluate_observation(
     asset.guards,
     final_row_count,
-    null_pct_opt,
+    obs_parsed.null_rate_pct,
     dur_ms,
     hist_rows,
     hist_durs
   )
 
-  overall_ok = exec_ok and checks_ok and anom.passed
+  all_blocking = obs_parsed.keel_blocking_alerts.concat(anom.blocking_alerts).unique
+  all_advisory = obs_parsed.keel_advisory_alerts.concat(anom.advisory_alerts).unique
+  overall_ok = exec_ok and checks_ok and anom.passed and obs_parsed.keel_blocking_alerts.empty?
   scrubbed_out = Scrub.redact_lines(out_stdout.lines.take(80), secrets)
   scrubbed_err = Scrub.redact_lines(
-    out_stderr.lines.concat(anom.blocking_alerts).concat(anom.advisory_alerts).take(80),
+    out_stderr.lines.concat(all_blocking).concat(all_advisory).take(80),
     secrets
   )
 
-  all_arts = asset.artifacts.concat(arts).unique
+  all_arts = asset.artifacts.concat(obs_parsed.artifacts).unique
   (next_run, next_step) = try ControlPlane.complete_step_run(
     files,
     db_path,
@@ -498,13 +705,14 @@ fn execute_step(
     phys_tbl,
     scrubbed_out,
     scrubbed_err,
-    meta_json,
+    obs_parsed.meta_json,
     final_row_count,
-    null_pct_opt,
-    q_rows,
+    obs_parsed.null_rate_pct,
+    obs_parsed.quarantine_rows,
+    obs_parsed.drift_psi_txt,
     all_arts,
-    anom.blocking_alerts,
-    anom.advisory_alerts,
+    all_blocking,
+    all_advisory,
     check_recs
   )
 
@@ -514,7 +722,7 @@ fn execute_step(
     else if not checks_ok
       "blocking asset check failed"
     else
-      anom.blocking_alerts.join("; ")
+      all_blocking.join("; ")
     end
     _alt = Alerts.dispatch_failure_alert(
       files,
@@ -644,4 +852,22 @@ fn doctor_report_from_cached(rf: ReadFiles, m: Manifest, stored: List(AssetRecor
     "issues": issues.to_json,
     "assets": Json.Array(asset_health)
   })
+end
+
+test "parse_meta_observations captures driftkeel PSI and auditkeel verdicts cleanly"
+  drift_json = "{\"tool\":\"driftkeel\",\"version\":\"0.1.0\",\"current_rows\":50,\"verdict\":\"drift\",\"features_drifted\":1,\"max_psi\":12.4339}"
+  d_obs = parse_meta_observations(drift_json, "")
+  assert d_obs.row_count == Some(50)
+  assert d_obs.drift_psi_txt == Some("12.4339")
+  assert d_obs.keel_blocking_alerts.size == 1
+  assert (d_obs.keel_blocking_alerts.first or "").contains?("max_psi=12.4339")
+
+  audit_fail = "{\"tool\":\"auditkeel\",\"status\":\"fail\",\"findings\":[{\"message\":\"join fanout\"}]}"
+  a_fail = parse_meta_observations(audit_fail, "")
+  assert a_fail.keel_blocking_alerts == ["auditkeel: status=fail, findings=1"]
+
+  audit_pass = "{\"tool\":\"auditkeel\",\"status\":\"pass\",\"findings\":[]}"
+  a_pass = parse_meta_observations(audit_pass, "")
+  assert a_pass.keel_blocking_alerts.empty?
+  assert a_pass.keel_advisory_alerts.empty?
 end

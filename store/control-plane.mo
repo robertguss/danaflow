@@ -200,29 +200,79 @@ fn compute_last_state_map(assets: List(AssetRecord), checks: List(CheckRecord)) 
   out
 end
 
+fn hydrate_world_meta(st: Store, wm: StageWorldMeta) : StageWorldMeta
+  case World.get_world(st, wm.world_id)
+    Ok(Some(wr)):
+      case wr.status
+        World.Open:
+          var label = wm.label
+          var status = "open"
+          var proposal_summary = wm.proposal_summary
+          var diff_json = wm.diff_json
+          var bindings_json = wm.bindings_json
+          for stp in wr.steps
+            case stp
+              World.CallStep(action: "stage.record_diff", args: act_args, reason: _):
+                case Json.decode[WorldStageDiffArgs](act_args.to_text.bytes)
+                  Ok(a):
+                    if not a.label.trim.empty?
+                      label = a.label.trim
+                    end
+                    status = "staged"
+                    diff_json = a.diff_json
+                    bindings_json = a.bindings_json
+                  Error(_): Unit
+                end
+              World.CallStep(action: "stage.propose_promotion", args: act_args, reason: _):
+                case Json.decode[WorldProposeArgs](act_args.to_text.bytes)
+                  Ok(a):
+                    status = "proposed"
+                    proposal_summary = Some(a.proposal_summary)
+                  Error(_): Unit
+                end
+              World.CallStep(action: _, args: _, reason: _) | World.ReadStep(
+                query: _,
+                args: _,
+                answer_hash: _,
+                answer: _
+              ): Unit
+            end
+          end
+          StageWorldMeta(
+            world_id: wm.world_id,
+            label: label,
+            env_name: wm.env_name,
+            run_id: wm.run_id,
+            status: status,
+            proposal_summary: proposal_summary,
+            diff_json: diff_json,
+            bindings_json: bindings_json,
+            created_by: wm.created_by,
+            created_at: wm.created_at
+          )
+        World.Landed(commit_txid: _) | World.Rejected(reason: _) | World.Dropped:
+          StageWorldMeta(
+            world_id: wm.world_id,
+            label: wm.label,
+            env_name: wm.env_name,
+            run_id: wm.run_id,
+            status: world_status_text(wr.status),
+            proposal_summary: wm.proposal_summary,
+            diff_json: wm.diff_json,
+            bindings_json: wm.bindings_json,
+            created_by: wm.created_by,
+            created_at: wm.created_at
+          )
+      end
+    Ok(None) | Error(_): wm
+  end
+end
+
 fn hydrate_worlds(st: Store) : Result(List(StageWorldMeta), StoreError)
   pairs = try Table.all(st, worlds_meta_table()).map_error(map_table)
   var out = []
   for p in pairs
-    wm = p.1
-    live_st = case World.get_world(st, wm.world_id)
-      Ok(Some(wr)): world_status_text(wr.status)
-      Ok(None) | Error(_): wm.status
-    end
-    out = out.append(
-      StageWorldMeta(
-        world_id: wm.world_id,
-        label: wm.label,
-        env_name: wm.env_name,
-        run_id: wm.run_id,
-        status: live_st,
-        proposal_summary: wm.proposal_summary,
-        diff_json: wm.diff_json,
-        bindings_json: wm.bindings_json,
-        created_by: wm.created_by,
-        created_at: wm.created_at
-      )
-    )
+    out = out.append(hydrate_world_meta(st, p.1))
   end
   Ok(out.sort_by_desc(fn(w) w.created_at end))
 end
@@ -559,7 +609,14 @@ fn get_world_meta(rf: ReadFiles, path: Text, world_id: Text) : Result(Option(Sta
     path,
     ledger_schema(),
     map_ledger,
-    fn(db) Table.get(Ledger.store(db), worlds_meta_table(), world_id).map_error(map_table) end
+    fn(db)
+      st = Ledger.store(db)
+      got = try Table.get(st, worlds_meta_table(), world_id).map_error(map_table)
+      case got
+        Some(wm): Ok(Some(hydrate_world_meta(st, wm)))
+        None: Ok(None)
+      end
+    end
   )
 end
 
@@ -1661,6 +1718,7 @@ fn complete_step_run(
   row_count: Option(Int),
   null_rate_pct: Option(Int),
   quarantine_rows: Int,
+  drift_psi_txt: Option(Text),
   artifacts: List(Text),
   blocking_alerts: List(Text),
   advisory_alerts: List(Text),
@@ -1729,7 +1787,7 @@ fn complete_step_run(
         null_rate_pct: null_rate_pct,
         duration_ms: duration_ms,
         quarantine_rows: quarantine_rows,
-        drift_psi_txt: None,
+        drift_psi_txt: drift_psi_txt,
         schema_hash: old_step.fingerprint,
         artifacts: artifacts,
         blocking_alerts: blocking_alerts,
@@ -2751,8 +2809,10 @@ test "ControlPlane sync, wave claim/complete, crash recovery, Virtual Env rollba
 
   # Complete raw -> wave 1 stg claims cleanly
   (_r_mid, _s_done) = must_ok_cp(
-    complete_step_run(files, dbp, clock, c_step.key, true, 0, 42, None, ["raw ok"], [], "{}", Some(120), Some(0), 0, [], [], [], [])
+    complete_step_run(files, dbp, clock, c_step.key, true, 0, 42, None, ["raw ok"], [], "{}", Some(120), Some(0), 0, Some("0.142"), [], [], [], [])
   )
+  obs_raw = must_ok_cp(list_observations(files.read_only, dbp, "raw", 5))
+  assert (obs_raw.first or stop "obs_raw").drift_psi_txt == Some("0.142")
   claimed2 = must_ok_cp(claim_next_ready_steps(files, dbp, clock, 4))
   assert claimed2.size == 1
   assert (claimed2.get(0) or stop "c1").1.asset_key == "stg"
@@ -2765,6 +2825,9 @@ test "ControlPlane sync, wave claim/complete, crash recovery, Virtual Env rollba
   # Speculative Stage World -> diff -> propose -> land & Virtual Env rollback
   wm = must_ok_cp(fork_stage_world(files, dbp, clock, rng, "PR 42 Diff", "pr_42", run1.id, "ai"))
   _sd = must_ok_cp(stage_record_diff(files, dbp, clock, wm.world_id, "PR 42 Diff", "[{\"asset\":\"stg\",\"delta\":5}]", "[{\"asset_key\":\"stg\",\"target_table\":\"stg\",\"physical_table\":\"df_phys_stg__aa11\",\"fingerprint\":\"aa11\",\"materialization\":\"table\"}]"))
+  staged_wm = (must_ok_cp(get_world_meta(files.read_only, dbp, wm.world_id))) or stop "staged_wm"
+  assert staged_wm.status == "staged"
+  assert staged_wm.bindings_json.contains?("df_phys_stg__aa11")
   _sp = must_ok_cp(stage_propose_promotion(files, dbp, clock, wm.world_id, "Safe +5 rows"))
   (v1, _lres) = must_ok_cp(
     land_and_promote_world(files, dbp, clock, wm.world_id, "prod", "[{\"asset_key\":\"stg\",\"target_table\":\"stg\",\"physical_table\":\"df_phys_stg__aa11\",\"fingerprint\":\"aa11\",\"materialization\":\"table\"}]", "admin")

@@ -380,7 +380,15 @@ fn execute_promote_sql(
     Some(sq_path):
       Proc.run_proc(cmd, net, env, wrapper, "sqlite3", [sq_path, sql_txt], 30)
     None:
-      Proc.run_proc(cmd, net, env, wrapper, "psql", ["-v", "ON_ERROR_STOP=1", uri, "-c", sql_txt], 30)
+      Proc.run_proc(
+        cmd,
+        net,
+        env,
+        wrapper,
+        "python3",
+        [Executor.pg_helper_path(env), "exec", "--uri", uri, "--sql", sql_txt],
+        30
+      )
   end
   case res
     Ok(out):
@@ -499,7 +507,24 @@ fn preview_asset_data(
             Error(ce): return Ok(Json.Object({"view": Json.String(vname), "rows": Json.Array([]), "note": Json.String("#{ce}")}))
           end
         None:
-          return Ok(Json.Object({"view": Json.String(vname), "rows": Json.Array([]), "note": Json.String("Postgres live preview via DanaBook")}))
+          case Proc.run_proc(
+            cmd,
+            net,
+            env,
+            [],
+            "python3",
+            [Executor.pg_helper_path(env), "query-json", "--uri", uri, "--sql", q],
+            15
+          )
+            Ok(out) if out.status == 0:
+              rows_j = case Json.parse(out.stdout)
+                Ok(j): j
+                Error(_): Json.Array([])
+              end
+              return Ok(Json.Object({"view": Json.String(vname), "dialect": Json.String(dialect), "rows": rows_j}))
+            Ok(out): return Ok(Json.Object({"view": Json.String(vname), "dialect": Json.String(dialect), "rows": Json.Array([]), "note": Json.String(out.stderr)}))
+            Error(ce): return Ok(Json.Object({"view": Json.String(vname), "dialect": Json.String(dialect), "rows": Json.Array([]), "note": Json.String("#{ce}")}))
+          end
       end
     DanaAsset(file: _, allow_export: _, dialect: _) | KeelAsset(tool: _, args: _) | CommandAsset(cmd: _):
       Ok(Json.Object({
@@ -691,7 +716,26 @@ fn build_lineage_payload(
   end
   blast = case (asset_opt, column_opt)
     (Some(ak), Some(ck)) if not ak.trim.empty? and not ck.trim.empty?:
-      Some(Introspect.column_blast_radius(graph, ak.trim, ck.trim))
+      br = Introspect.column_blast_radius(graph, ak.trim, ck.trim)
+      imp_assets = [br.asset]
+        .concat(br.upstream.map(fn(e) e.from_asset end))
+        .concat(br.downstream.map(fn(e) e.to_asset end))
+        .unique
+      imp_cols = ["#{br.asset}.#{br.column}"]
+        .concat(br.upstream.map(fn(e) "#{e.from_asset}.#{e.from_column}" end))
+        .concat(br.downstream.map(fn(e) "#{e.to_asset}.#{e.to_column}" end))
+        .unique
+      Some(
+        Json.Object({
+          "asset": Json.String(br.asset),
+          "column": Json.String(br.column),
+          "upstream": br.upstream.to_json,
+          "downstream": br.downstream.to_json,
+          "tags": br.tags.to_json,
+          "impacted_assets": imp_assets.to_json,
+          "impacted_columns": imp_cols.to_json
+        })
+      )
     _: None
   end
   Ok(
