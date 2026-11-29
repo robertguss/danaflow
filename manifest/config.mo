@@ -64,7 +64,7 @@ enum PartitionDef
 end
 
 enum AssetKind
-  DanaAsset(file: Text, allow_export: List(Text), dialect: Text)
+  DanaAsset(file: Text, allow_export: List(Text), dialect: Text, args: List(Text))
   SqlAsset(file: Text, dialect: Text, db: Text)
   KeelAsset(tool: Text, args: List(Text))
   CommandAsset(cmd: Text)
@@ -242,7 +242,7 @@ end
 
 fn asset_kind_tag(k: AssetKind) : Text
   case k
-    DanaAsset(file: _, allow_export: _, dialect: _): "dana"
+    DanaAsset(file: _, allow_export: _, dialect: _, args: _): "dana"
     SqlAsset(file: _, dialect: _, db: _): "sql"
     KeelAsset(tool: _, args: _): "keel"
     CommandAsset(cmd: _): "cmd"
@@ -286,9 +286,19 @@ fn expand_env_vars(raw: Text, env: Env) : (Text, List(Text))
           j += 1
         end
         if j < n and (cs.get(j) or ' ') == '}'
-          key = Text.from_chars(vname)
+          inner = Text.from_chars(vname)
+          parts = inner.split(":-")
+          (key, fallback_opt) = if parts.size > 1
+            (parts.first or "", Some(parts.drop(1).join(":-")))
+          else
+            (inner, None)
+          end
           vars = vars.append(key)
-          val = env.get(key) or ""
+          raw_val = env.get(key) or ""
+          val = case fallback_opt
+            Some(fb): if raw_val.trim.empty?: fb else: raw_val
+            None: raw_val
+          end
           for vc in val.chars
             out = out.append(vc)
           end
@@ -516,7 +526,8 @@ fn parse_asset(key: Text, tbl: Map(Text, Json), host_env: Env) : Result((AssetDe
       DanaAsset(
         file: p.trim,
         allow_export: Toml.obj_str_list(tbl, "allow_export"),
-        dialect: (Toml.obj_str(tbl, "dialect") or "postgres").trim
+        dialect: (Toml.obj_str(tbl, "dialect") or "postgres").trim,
+        args: Toml.obj_str_list(tbl, "args").map(fn(a) a.trim end).filter(fn(a) not a.empty? end)
       )
     None:
       case sql_path
@@ -2096,4 +2107,37 @@ test "load_manifest handles includes, env expansion, runkeel/dbt import, and sca
     "[rbac.role.superuser]\nallow_tags = [\"*\"]\n",
     Env.of({})
   ) is Error(_)
+
+  # Shell default fallback `${VAR:-default}` & `DanaAsset.args`
+  fb_toml = """
+  [project]
+  name = "fallback-test"
+
+  [env.local]
+  db = { Lake = "${DATABASE_URL:-postgresql://127.0.0.1:5432/wts_data_lake_v2}", Analytics = "duckdb://.danaflow/a.duckdb" }
+
+  [asset.daily_dana]
+  dana = "dana/daily.dana"
+  args = ["$TODAY", "$TODAY_MINUS_30D"]
+  """
+  m_fb_unset = case parse_manifest_text(fb_toml, Env.of({}))
+    Ok(v): v
+    Error(_ce): stop "fallback unset failed"
+  end
+  assert resolve_db_bindings(m_fb_unset, "local").get("Lake") == Some("postgresql://127.0.0.1:5432/wts_data_lake_v2")
+  assert m_fb_unset.discovered_secret_vars.contains?("DATABASE_URL")
+  da = m_fb_unset.assets.find(fn(a) a.key == "daily_dana" end) or stop "daily_dana"
+  case da.kind
+    DanaAsset(file: _, allow_export: _, dialect: _, args: dargs):
+      assert dargs == ["$TODAY", "$TODAY_MINUS_30D"]
+    SqlAsset(file: _, dialect: _, db: _) | KeelAsset(tool: _, args: _) | CommandAsset(cmd: _) | SourceAsset(
+      source_key: _,
+      connector: _
+    ): stop "expected DanaAsset"
+  end
+  m_fb_set = case parse_manifest_text(fb_toml, Env.of({"DATABASE_URL": "postgresql://custom:5432/db"}))
+    Ok(v): v
+    Error(_ce): stop "fallback set failed"
+  end
+  assert resolve_db_bindings(m_fb_set, "local").get("Lake") == Some("postgresql://custom:5432/db")
 end

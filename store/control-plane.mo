@@ -379,7 +379,7 @@ end
 
 fn asset_source_path(a: AssetDef) : Text
   case a.kind
-    Config.DanaAsset(file: f, allow_export: _, dialect: _): f
+    Config.DanaAsset(file: f, allow_export: _, dialect: _, args: _): f
     Config.SqlAsset(file: f, dialect: _, db: _): f
     Config.KeelAsset(tool: t, args: args): "#{t} #{args.join(" ")}".trim
     Config.CommandAsset(cmd: c): c

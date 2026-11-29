@@ -151,7 +151,7 @@ fn match_changed_files_to_selectors(m: Manifest, files: List(Text)) : (List(Text
   var selectors = []
   for a in m.assets
     asset_file = case a.kind
-      DanaAsset(file: fp, allow_export: _, dialect: _): normalize_rel_path(fp)
+      DanaAsset(file: fp, allow_export: _, dialect: _, args: _): normalize_rel_path(fp)
       SqlAsset(file: fp, dialect: _, db: _): normalize_rel_path(fp)
       SourceAsset(source_key: sk, connector: _): src_paths.get(sk) or ""
       KeelAsset(tool: _, args: _) | CommandAsset(cmd: _): ""

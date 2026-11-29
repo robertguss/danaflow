@@ -75,7 +75,7 @@ end
 
 fn asset_source_file(kind: AssetKind) : Option(Text)
   case kind
-    DanaAsset(file: f, allow_export: _, dialect: _): Some(f)
+    DanaAsset(file: f, allow_export: _, dialect: _, args: _): Some(f)
     SqlAsset(file: f, dialect: _, db: _): Some(f)
     KeelAsset(tool: _, args: _): None
     CommandAsset(cmd: _): None

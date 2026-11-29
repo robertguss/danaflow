@@ -572,7 +572,7 @@ fn fallback_assets_ro(_rf: ReadFiles, m: Config.Manifest, plan: Dag.ExecutionPla
         None: "not yet materialized"
       end
       src_p = case a.kind
-        Config.DanaAsset(file: f, allow_export: _, dialect: _): f
+        Config.DanaAsset(file: f, allow_export: _, dialect: _, args: _): f
         Config.SqlAsset(file: f, dialect: _, db: _): f
         Config.KeelAsset(tool: t, args: args): "#{t} #{args.join(" ")}".trim
         Config.CommandAsset(cmd: c): c

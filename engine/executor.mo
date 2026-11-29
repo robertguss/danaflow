@@ -11,6 +11,7 @@ doctor_report,
 doctor_report_from_cached
 
 use Command
+use Date
 use Engine.Alerts
 use Engine.Anomaly
 use Engine.Dag
@@ -26,6 +27,8 @@ use Manifest.Config{
   AssetKind,
   Manifest,
   active_env_profile,
+  expand_env_vars,
+  parse_manifest_text,
   resolve_db_bindings,
   resolve_wrapper
 }
@@ -358,6 +361,71 @@ fn inspect_relation_stats(
   end
 end
 
+fn expand_dana_arg(raw: Text, now: Time, env: Env) : Text
+  d_today = Date.from_time_utc(now)
+  today_s = d_today.to_iso
+  d30_s = case d_today.add_days(-30)
+    Some(d): d.to_iso
+    None: today_s
+  end
+  d365_s = case d_today.add_days(-365)
+    Some(d): d.to_iso
+    None: today_s
+  end
+  with_dates = raw.replace("$TODAY_MINUS_365D", d365_s).replace("$TODAY_MINUS_30D", d30_s).replace(
+    "$TODAY",
+    today_s
+  )
+  (expanded, _vars) = expand_env_vars(with_dates, env)
+  expanded
+end
+
+fn build_dana_exec_args(
+  rf: ReadFiles,
+  m: Manifest,
+  dbs: Map(Text, Text),
+  env: Env,
+  now: Time,
+  file_path: Text,
+  allow_tags: List(Text),
+  dana_args: List(Text),
+  is_stage?: Bool,
+  partition_key: Option(Text)
+) : List(Text)
+  var args = [if is_stage?: "dry-run" else: "run", "--json"]
+  case m.project.policy
+    Some(pol): args = args.concat(["--policy", pol])
+    None: Unit
+  end
+  case m.project.schema_lock
+    Some(sl) if rf.exists?(sl): args = args.concat(["--schema-lock", sl])
+    Some(_) | None: Unit
+  end
+  for (dn, du) in dbs.entries
+    if not du.trim.empty? and not Venv.is_duckdb_uri?(du)
+      args = args.concat(["--db", "#{dn}=#{du}"])
+    end
+  end
+  if not allow_tags.empty? and not is_stage?
+    args = args.concat(["--allow-export", allow_tags.join(",")])
+  end
+  args = args.append(file_path)
+  var script_args = []
+  for raw_a in dana_args
+    exp_a = expand_dana_arg(raw_a, now, env).trim
+    if not exp_a.empty?
+      script_args = script_args.append(exp_a)
+    end
+  end
+  if partition_key is Some(pv)
+    script_args = script_args.concat(["--partition", pv])
+  end
+  if not script_args.empty?
+    args = args.append("--").concat(script_args)
+  end
+  args
+end
+
 fn run_attached_checks(
   cmd: Command,
   net: Network,
@@ -374,7 +442,7 @@ fn run_attached_checks(
   for chk in asset.checks
     res = if chk.kind == "dana_test"
       src_file = case asset.kind
-        DanaAsset(file: f, allow_export: _, dialect: _): f
+        DanaAsset(file: f, allow_export: _, dialect: _, args: _): f
         SqlAsset(file: f, dialect: _, db: _) | KeelAsset(tool: f, args: _) | CommandAsset(cmd: f) | SourceAsset(
           source_key: f,
           connector: _
@@ -399,7 +467,7 @@ fn run_attached_checks(
             ["check", "--format", "json", "--dialect", dialect, f],
             60
           )
-        DanaAsset(file: f, allow_export: _, dialect: _) | KeelAsset(tool: f, args: _) | CommandAsset(
+        DanaAsset(file: f, allow_export: _, dialect: _, args: _) | KeelAsset(tool: f, args: _) | CommandAsset(
           cmd: f
         ) | SourceAsset(source_key: f, connector: _):
           run_wrapped_command(cmd, net, env, wrapper, "sqlkeel", ["check", "--format", "json", f], 60)
@@ -495,26 +563,19 @@ fn execute_step(
     attempt += 1
     export_arts = []
     case asset.kind
-      DanaAsset(file: file_path, allow_export: allow_tags, dialect: _):
-        var args = [if is_stage?: "dry-run" else: "run", "--json"]
-        case m.project.policy
-          Some(pol): args = args.concat(["--policy", pol])
-          None: Unit
-        end
-        case m.project.schema_lock
-          Some(sl): args = args.concat(["--schema-lock", sl])
-          None: Unit
-        end
-        for (dn, du) in dbs.entries
-          args = args.concat(["--db", "#{dn}=#{du}"])
-        end
-        if not allow_tags.empty? and not is_stage?
-          args = args.concat(["--allow-export", allow_tags.join(",")])
-        end
-        args = args.append(file_path)
-        if step_rec.partition_key is Some(pv)
-          args = args.concat(["--", "--partition", pv])
-        end
+      DanaAsset(file: file_path, allow_export: allow_tags, dialect: _, args: dana_args):
+        args = build_dana_exec_args(
+          files.read_only,
+          m,
+          dbs,
+          env,
+          start_t,
+          file_path,
+          allow_tags,
+          dana_args,
+          is_stage?,
+          step_rec.partition_key
+        )
         case run_wrapped_command(cmd, net, env, wrapper, m.project.dana_bin, args, asset.timeout_sec)
           Ok(out):
             exit_code = out.status
@@ -914,7 +975,7 @@ fn uses_duckdb?(m: Manifest) : Bool
   asset_uses = m.assets.any?(fn(a)
     case a.kind
       SqlAsset(file: _, dialect: d, db: _): d.trim.ascii_lowercase == "duckdb"
-      DanaAsset(file: _, allow_export: _, dialect: d): d.trim.ascii_lowercase == "duckdb"
+      DanaAsset(file: _, allow_export: _, dialect: d, args: _): d.trim.ascii_lowercase == "duckdb"
       SourceAsset(source_key: _, connector: c): c.trim.ascii_lowercase == "parquet"
       KeelAsset(tool: _, args: _) | CommandAsset(cmd: _): false
     end or (
@@ -1056,4 +1117,84 @@ test "parse_meta_observations captures driftkeel PSI and auditkeel verdicts clea
   a_pass = parse_meta_observations(audit_pass, "")
   assert a_pass.keel_blocking_alerts.empty?
   assert a_pass.keel_advisory_alerts.empty?
+end
+
+test "build_dana_exec_args skips duckdb bindings, skips missing schema_lock, and expands date args"
+  toml_txt = """
+  [project]
+  name = "dana-exec-test"
+  policy = "dana/dana.policy"
+  schema_lock = "dana/schema.lock"
+
+  [env.local]
+  db = { Lake = "postgresql://127.0.0.1:5432/wts", Analytics = "duckdb://.danaflow/a.duckdb" }
+
+  [asset.ladder]
+  dana = "dana/backtest_ladder.dana"
+  args = ["$TODAY", "$TODAY_MINUS_30D", "$TODAY_MINUS_365D"]
+  """
+  m = case parse_manifest_text(toml_txt, Env.of({}))
+    Ok(v): v
+    Error(_): stop "manifest parse"
+  end
+  dbs = resolve_db_bindings(m, "local")
+  t0 = Time.parse("2026-11-29T12:00:00Z") or stop "t0"
+
+  files_no_lock = Files.in_memory({"dana/dana.policy": "version 1\n"})
+  args_no_lock = build_dana_exec_args(
+    files_no_lock.read_only,
+    m,
+    dbs,
+    Env.of({}),
+    t0,
+    "dana/backtest_ladder.dana",
+    ["ferpa"],
+    ["$TODAY", "$TODAY_MINUS_30D", "$TODAY_MINUS_365D"],
+    false,
+    None
+  )
+  assert args_no_lock == [
+    "run",
+    "--json",
+    "--policy",
+    "dana/dana.policy",
+    "--db",
+    "Lake=postgresql://127.0.0.1:5432/wts",
+    "--allow-export",
+    "ferpa",
+    "dana/backtest_ladder.dana",
+    "--",
+    "2026-11-29",
+    "2026-10-30",
+    "2025-11-29"
+  ]
+
+  files_with_lock = Files.in_memory({"dana/dana.policy": "version 1\n", "dana/schema.lock": "# lock\n"})
+  args_with_lock = build_dana_exec_args(
+    files_with_lock.read_only,
+    m,
+    dbs,
+    Env.of({}),
+    t0,
+    "dana/backtest_ladder.dana",
+    [],
+    ["$TODAY"],
+    true,
+    Some("2026SP")
+  )
+  assert args_with_lock == [
+    "dry-run",
+    "--json",
+    "--policy",
+    "dana/dana.policy",
+    "--schema-lock",
+    "dana/schema.lock",
+    "--db",
+    "Lake=postgresql://127.0.0.1:5432/wts",
+    "dana/backtest_ladder.dana",
+    "--",
+    "2026-11-29",
+    "--partition",
+    "2026SP"
+  ]
 end

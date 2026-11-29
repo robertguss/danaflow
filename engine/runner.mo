@@ -610,7 +610,7 @@ fn preview_asset_data(
         Venv.env_view_name(prof.virtual_env, tbl, dialect)
       end
       preview_sql_relation(cmd, net, env, uri, dialect, vname)
-    DanaAsset(file: _, allow_export: _, dialect: _) | KeelAsset(tool: _, args: _) | CommandAsset(cmd: _):
+    DanaAsset(file: _, allow_export: _, dialect: _, args: _) | KeelAsset(tool: _, args: _) | CommandAsset(cmd: _):
       Ok(Json.Object({
         "asset": Json.String(asset.key),
         "artifacts": asset.artifacts.to_json,

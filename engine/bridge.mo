@@ -10,7 +10,7 @@ use Auth.Guard{OperatorPrincipal}
 use Auth.Rbac
 use Http
 use Json
-use Manifest.Config{Manifest, load_manifest}
+use Manifest.Config{AssetKind, Manifest, load_manifest}
 use Store.Schema{BridgeProposalRecord}
 
 ## Strict snake_case identifier guard blocking path traversal (`..`, `/`, `\`) or TOML injection.
@@ -94,23 +94,39 @@ fn build_danabook_handoff(
     "- **Project:** `#{m.project.name}`",
     "- **Operator:** `#{principal.email}` (`role:#{principal.role}`)"
   ]
-  code_src = case clean_ak
+  (code_kind, code_src) = case clean_ak
     Some(ak):
       case m.assets.find(fn(a) a.key == ak end)
         Some(ad):
-          tbl = ad.target_table or ad.key
-          "-- Explore promoted or staged rows for asset '#{ak}'\nSELECT * FROM #{tbl} LIMIT 50;"
-        None: "-- Explore asset '#{ak}'\nSELECT * FROM #{ak} LIMIT 50;"
+          case ad.kind
+            DanaAsset(file: fp, allow_export: _, dialect: _, args: _):
+              pol_ref = m.project.policy or "dana.policy"
+              (
+                "code",
+                "# Explore Dana asset '#{ak}' (source: #{fp}, policy: #{pol_ref})\n# Write exploratory Dana expressions against Lake below.\nsummary = table\n  | asset | source_file | policy |\n  | \"#{ak}\" | \"#{fp}\" | \"#{pol_ref}\" |\nend\nsummary"
+              )
+            SqlAsset(file: _, dialect: _, db: _) | KeelAsset(tool: _, args: _) | CommandAsset(
+              cmd: _
+            ) | SourceAsset(source_key: _, connector: _):
+              tbl = ad.target_table or ad.key
+              ("sql", "-- Explore promoted or staged rows for asset '#{ak}'\nSELECT * FROM #{tbl} LIMIT 50;")
+          end
+        None: ("sql", "-- Explore asset '#{ak}'\nSELECT * FROM #{ak} LIMIT 50;")
       end
     None:
       case clean_mk
         Some(mk):
-          "-- Explore governed metric '#{mk}' breakdown\n-- Promote validated transform cells back to DanaFlow when ready.\nSELECT 1 AS ready;"
+          (
+            "sql",
+            "-- Explore governed metric '#{mk}' breakdown\n-- Promote validated transform cells back to DanaFlow when ready.\nSELECT 1 AS ready;"
+          )
         None:
-          "# Write reactive Dana transformations and promote ready cells back to DanaFlow\nresult = [1, 2, 3]\nresult"
+          (
+            "code",
+            "# Write reactive Dana transformations and promote ready cells back to DanaFlow\nresult = [1, 2, 3]\nresult"
+          )
       end
   end
-  code_kind = if clean_ak is Some(_) or clean_mk is Some(_): "sql" else: "code"
 
   src_url = case danaflow_url
     Some(u) if not u.trim.empty?:

@@ -361,7 +361,7 @@ fn introspect_asset(
   upstream_cols: Map(Text, Map(Text, List(Text)))
 ) : AssetIntrospection
   case asset.kind
-    DanaAsset(file: path, allow_export: _, dialect: dialect):
+    DanaAsset(file: path, allow_export: _, dialect: dialect, args: _):
       src_txt = case rf.read_text(path)
         Ok(t): t
         Error(_): ""
