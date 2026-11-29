@@ -66,6 +66,13 @@ show_contracts_studio,
 api_list_contracts,
 api_verify_contracts,
 api_blast_radius,
+CopilotMetricHint(..),
+CopilotStudioProps(..),
+show_copilot_studio,
+api_copilot_ask,
+api_copilot_triage,
+api_copilot_history,
+api_copilot_clear,
 webhook_sensor,
 post_mcp,
 job_scheduler_tick,
@@ -86,6 +93,7 @@ use Command
 use Date
 use Engine.CiDiff
 use Engine.Contracts
+use Engine.Copilot
 use Engine.Dag
 use Engine.Executor
 use Engine.Ingest
@@ -101,6 +109,7 @@ use Store.Schema{
   AssetRecord,
   AuditItem,
   CheckRecord,
+  CopilotMessageRecord,
   DashboardCardRecord,
   ObservationRecord,
   PartitionStateRecord,
@@ -254,6 +263,29 @@ struct ContractsStudioProps
   virtual_envs: List(VirtualEnvSnapshot)
 end
 
+struct CopilotMetricHint
+  key: Text
+  label: Text
+  asset: Text
+  format: Text
+  dimensions: List(Text)
+  time_dimension: Option(Text)
+  min_group_size: Int
+end
+
+struct CopilotStudioProps
+  project_name: Text
+  active_env: Text
+  llm_configured: Bool
+  failed_runs: Int
+  breached_contracts: Int
+  quarantined_sources: Int
+  ledger_verified: Bool
+  ledger_tip_hash: Text
+  metrics: List(CopilotMetricHint)
+  history: List(CopilotMessageRecord)
+end
+
 struct LoginProps
   auth_required: Bool
   default_email: Text
@@ -310,6 +342,12 @@ fn contracts() : List(Inertia.PageContract)
     Inertia.page_contract[ContractsStudioProps, SharedProps](
       "ContractsStudio",
       ["/contracts"],
+      Inertia.Of,
+      Inertia.Of
+    ),
+    Inertia.page_contract[CopilotStudioProps, SharedProps](
+      "CopilotStudio",
+      ["/copilot"],
       Inertia.Of,
       Inertia.Of
     ),
@@ -1593,6 +1631,213 @@ fn api_blast_radius(
   end
   blast = Contracts.compute_blast_radius(m, clean_a, dashboards)
   Ok(Api.json_response(200, blast.to_json))
+end
+
+## `GET /copilot` — Governed AI Analyst (`Ask DanaFlow`) & Incident Triage Copilot (`ReadFiles`-only).
+fn show_copilot_studio(
+  req: Api.Request,
+  rf: ReadFiles,
+  clock: Clock,
+  env: Env
+) : Result(Api.Response, AppError)
+  principal = case Guard.authenticate_session(req, rf, clock, env)
+    Ok(p): p
+    Error(_): return Ok(Inertia.redirect("/login"))
+  end
+  cfg = try load_inertia_config(rf, env)
+  if Inertia.check_version(req, cfg) is Some(c)
+    return Ok(c)
+  end
+  m = try Config.load_manifest(rf, Runner.manifest_path(env), env).map_error(
+    fn(e) AppServerFailed(reason: Config.config_err_text(e)) end
+  )
+  env_name = Runner.env_name_from_env(env)
+  prof = Config.active_env_profile(m, env_name)
+  dbp = db_path(env)
+  pol_k = Metrics.policy_min_group_size(rf, m)
+
+  failed_runs = if rf.exists?(dbp)
+    case ControlPlane.list_runs(rf, dbp, 30)
+      Ok(rs): rs.filter(fn(r) r.status == "failed" end).size
+      Error(_): 0
+    end
+  else
+    0
+  end
+  breached_c = if rf.exists?(dbp)
+    case ControlPlane.list_contract_statuses(rf, dbp)
+      Ok(cs): cs.filter(fn(c) c.status == "breached" or c.status == "stale" end).size
+      Error(_): 0
+    end
+  else
+    0
+  end
+  quarantined_s = if rf.exists?(dbp)
+    case ControlPlane.list_source_states(rf, dbp)
+      Ok(ss): ss.filter(fn(s) s.last_sync_status == "failed" or s.total_quarantine_rows > 0 end).size
+      Error(_): 0
+    end
+  else
+    0
+  end
+  history = if rf.exists?(dbp)
+    case ControlPlane.list_copilot_messages(rf, dbp, 25)
+      Ok(hs): hs
+      Error(_): []
+    end
+  else
+    []
+  end
+  (ver, tip) = if rf.exists?(dbp)
+    case ControlPlane.verify_ledger(rf, dbp)
+      Ok(rep): (true, rep.audit.last_hash)
+      Error(_): (false, "")
+    end
+  else
+    (false, "")
+  end
+  hints = m.metrics.map(
+    fn(mt)
+      eff_k = if pol_k > mt.min_group_size: pol_k else: mt.min_group_size
+      CopilotMetricHint(
+        key: mt.key,
+        label: mt.label,
+        asset: mt.asset,
+        format: mt.format,
+        dimensions: mt.dimensions,
+        time_dimension: mt.time_dimension,
+        min_group_size: eff_k
+      )
+    end
+  )
+
+  fk = flash_key(env)
+  (flash, had_f) = Flash.take(req, fk)
+  props = CopilotStudioProps(
+    project_name: m.project.name,
+    active_env: prof.virtual_env,
+    llm_configured: Copilot.llm_configured?(env),
+    failed_runs: failed_runs,
+    breached_contracts: breached_c,
+    quarantined_sources: quarantined_s,
+    ledger_verified: ver,
+    ledger_tip_hash: tip,
+    metrics: hints,
+    history: history
+  )
+  res = Inertia.render(
+    req,
+    cfg,
+    "CopilotStudio",
+    json_to_obj(props.to_json),
+    make_shared(Some(principal), flash, m.project.name, env)
+  )
+  Ok(Flash.clear_if_present(res, had_f, Guard.secure_cookies?(env)))
+end
+
+## `POST /api/copilot/ask` — NL question -> governed `[metric.*]` SQL + FERPA k-anonymity execution.
+fn api_copilot_ask(
+  req: Api.Request,
+  files: Files,
+  cmd: Command,
+  net: Network,
+  clock: Clock,
+  env: Env
+) : Result(Api.Response, AppError)
+  p = try require_auth_for_mutation(req, files.read_only, clock, env)
+  body = try parse_body(req)
+  q = (body.text_at("question") or "").trim
+  if q.empty?
+    return Error(AppBadRequest(reason: "question is required"))
+  end
+  venv_opt = case body.text_at("virtual_env")
+    Some(s) if not s.trim.empty?: Some(s.trim)
+    Some(_) | None: None
+  end
+  m = try Config.load_manifest(files.read_only, Runner.manifest_path(env), env).map_error(
+    fn(e) AppServerFailed(reason: Config.config_err_text(e)) end
+  )
+  rep = try Copilot.ask_metrics(
+    files,
+    cmd,
+    net,
+    clock,
+    env,
+    m,
+    q,
+    venv_opt,
+    true,
+    p.email
+  ).map_error(fn(e) AppBadRequest(reason: e) end)
+  Ok(publish_ws(Api.json_response(200, rep.to_json), "copilot.answered"))
+end
+
+## `POST /api/copilot/triage` — Correlates failures, contract breaches, quarantine, PSI drift & blast radius.
+fn api_copilot_triage(
+  req: Api.Request,
+  files: Files,
+  cmd: Command,
+  net: Network,
+  clock: Clock,
+  env: Env
+) : Result(Api.Response, AppError)
+  p = try require_auth_for_mutation(req, files.read_only, clock, env)
+  body = try parse_body(req)
+  run_opt = case body.text_at("run_id")
+    Some(s) if not s.trim.empty?: Some(s.trim)
+    Some(_) | None: None
+  end
+  asset_opt = case body.text_at("asset_key")
+    Some(s) if not s.trim.empty?: Some(s.trim)
+    Some(_) | None: None
+  end
+  contract_opt = case body.text_at("contract_key")
+    Some(s) if not s.trim.empty?: Some(s.trim)
+    Some(_) | None: None
+  end
+  m = try Config.load_manifest(files.read_only, Runner.manifest_path(env), env).map_error(
+    fn(e) AppServerFailed(reason: Config.config_err_text(e)) end
+  )
+  dossier = try Copilot.triage_incident(
+    files,
+    cmd,
+    net,
+    clock,
+    env,
+    m,
+    run_opt,
+    asset_opt,
+    contract_opt,
+    true,
+    p.email
+  ).map_error(fn(e) AppBadRequest(reason: e) end)
+  Ok(publish_ws(Api.json_response(200, dossier.to_json), "copilot.triaged"))
+end
+
+## `GET /api/copilot/history` — Lists persisted Copilot Q&A and triage records (`ReadFiles`-only).
+fn api_copilot_history(
+  req: Api.Request,
+  rf: ReadFiles,
+  clock: Clock,
+  env: Env
+) : Result(Api.Response, AppError)
+  _p = try Guard.authorize_request(req, rf, clock, env).map_error(map_guard)
+  rows = try ControlPlane.list_copilot_messages(rf, db_path(env), 30).map_error(map_store)
+  Ok(Api.json_response(200, Json.Object({"history": rows.to_json})))
+end
+
+## `POST /api/copilot/clear` — Clears persisted Copilot session history.
+fn api_copilot_clear(
+  req: Api.Request,
+  files: Files,
+  clock: Clock,
+  env: Env
+) : Result(Api.Response, AppError)
+  p = try require_auth_for_mutation(req, files.read_only, clock, env)
+  removed = try ControlPlane.clear_copilot_messages(files, db_path(env), clock, p.email).map_error(
+    map_store
+  )
+  Ok(publish_ws(Api.json_response(200, Json.Object({"ok": Json.Boolean(true), "deleted": Json.int(removed)})), "copilot.cleared"))
 end
 
 ## `GET /governance` — Cryptographic Ledger Proof, Policy, Search & Doctor (`ReadFiles`-only).

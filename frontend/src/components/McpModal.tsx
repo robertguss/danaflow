@@ -35,6 +35,9 @@ const MCP_TOOLS = [
   "danaflow_list_contracts",
   "danaflow_verify_contracts",
   "danaflow_blast_radius",
+  "danaflow_ask_metrics",
+  "danaflow_triage_incident",
+  "danaflow_recommend_remediation",
 ];
 
 const MCP_RESOURCES = [

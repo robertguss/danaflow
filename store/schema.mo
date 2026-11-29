@@ -17,6 +17,7 @@ users_bucket,
 dashboards_bucket,
 sources_bucket,
 contracts_bucket,
+copilot_bucket,
 counters_bucket,
 AssetRecord(..),
 RunRecord(..),
@@ -32,6 +33,7 @@ AdminUserRecord(..),
 DashboardCardRecord(..),
 SourceStateRecord(..),
 ContractStatusRecord(..),
+CopilotMessageRecord(..),
 AuditItem(..),
 SearchHitView(..),
 WorldStageDiffArgs(..),
@@ -60,6 +62,7 @@ users_table,
 dashboards_table,
 sources_table,
 contracts_table,
+copilot_table,
 counters_table,
 ledger_schema,
 search_fts_index,
@@ -90,6 +93,7 @@ users_bucket = "df_users"
 dashboards_bucket = "df_dashboards"
 sources_bucket = "df_sources"
 contracts_bucket = "df_contracts"
+copilot_bucket = "df_copilot"
 counters_bucket = "df_counters"
 
 ## Resolves control-plane MoDB file path (`DANAFLOW_DB_PATH` or `.danaflow/danaflow.modb`).
@@ -322,6 +326,20 @@ struct ContractStatusRecord
   verified_by: Text
 end
 
+struct CopilotMessageRecord
+  id: Text
+  mode: Text
+  question: Text
+  answer: Text
+  planner_mode: Text
+  metric_key: Option(Text)
+  result_json: Text
+  actions_json: Text
+  virtual_env: Text
+  created_by: Text
+  created_at: Text
+end
+
 struct AuditItem
   seq: Int
   principal: Text
@@ -465,6 +483,10 @@ end
 
 fn contracts_table() : Table.Table(Text, ContractStatusRecord)
   Table.text_key[ContractStatusRecord](contracts_bucket)
+end
+
+fn copilot_table() : Table.Table(Text, CopilotMessageRecord)
+  Table.text_key[CopilotMessageRecord](copilot_bucket)
 end
 
 fn counters_table() : Table.Table(Text, Int)

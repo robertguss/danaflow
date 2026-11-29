@@ -9,7 +9,7 @@
 - **Native Keel Telemetry & Drift Gates:** Captures structured PSI scores (`drift_psi_txt`) and blocking/advisory verdicts directly from `driftkeel`, `auditkeel`, and `evalkeel` JSON outputs alongside 14-run rolling-median anomaly detection.
 - **Column-Level & `[pii]`/`[ferpa]` Privacy Lineage + DanaBook Loop:** Combines `dana explain` sensitivity provenance with `sqlkeel lineage` column blast-radius graphs and 1-click **Open in DanaBook** (`DANAFLOW` -> `DANABOOK_URL/explorer?...`) deep-links.
 - **Zero-Ops Single Control Plane → Laptop to Render:** Runs locally via `bin/danaflow dev` (zero login friction, `fnox exec --` secrets) and deploys cleanly to Render with Persistent Disk, `Arvo.Auth`, crash-safe recovery, webhook/Slack alerts, and SHA-256 hash-chained `_modb_audit` Run Proof Receipts.
-- **AI-Native Operations (`POST /mcp` + `bin/danaflow mcp`):** 28 MCP tools & 7 resources for incident triage, safe speculative dry-runs, governed BI queries, ingestion drift quarantine, data contract/SLA verification, PR impact diffs, and approval proposals.
+- **AI-Native Operations (`POST /mcp` + `bin/danaflow mcp`):** 31 MCP tools & 7 resources for incident triage, safe speculative dry-runs, governed BI queries, ingestion drift quarantine, data contract/SLA verification, NL-to-metric copilot, PR impact diffs, and approval proposals.
 
 ## Quickstart
 
@@ -131,3 +131,19 @@ schema = { student_id = "text", gpa = "float", status = "text" }
 - **Downstream Blast Radius & CI Gating:** Computes affected downstream assets, governed metrics, saved dashboard cards, consumers, and privacy tags on every evaluation, and gates `danaflow ci-diff` automatically when a PR breaches an asset contract.
 - **Background SLA Sweep & UI (`GET /contracts`):** Periodic scheduler ticks monitor `freshness_sla` transitions without alert spam; the **Contracts & SLAs** page offers 1-click **Verify Now**, ODCS YAML export, violation drill-down, and 1-click Virtual Env **Rollback**.
 - **MCP 2025-03-26 (28 tools, 7 resources):** Adds `danaflow_list_contracts`, `danaflow_verify_contracts`, `danaflow_blast_radius`, and resource `danaflow://contracts`.
+
+## Governed AI Data Analyst & Autonomous Incident Copilot (`danaflow ask` + `danaflow triage`)
+
+Ask analytics questions in plain English or diagnose multi-signal pipeline incidents in one command with strict zero-PII guarantees:
+
+```bash
+# 1. Natural-language governed metric query (enforces FERPA k-anonymity automatically)
+./bin/danaflow ask "Average GPA by department for 2026SP" examples/academy-lake/danaflow.toml
+
+# 2. Autonomous root-cause triage across failed runs, contract breaches, quarantine & Blast Radius
+./bin/danaflow triage examples/academy-lake/danaflow.toml [--asset KEY | --contract KEY | --run ID]
+```
+
+- **Zero Raw PII Exposure:** Every NL question compiles strictly through declared `[metric.*]` allowlists and mandatory `HAVING COUNT(*) >= k` FERPA k-anonymity suppression — raw rows never leave the database. Works 100% deterministically out of the box with zero API keys, and optionally uses an OpenAI-compatible planner via `DANAFLOW_LLM_URL` + `DANAFLOW_LLM_API_KEY` (automatically secret-scrubbed and allowlist-validated).
+- **Autonomous Multi-Signal Triage:** Correlates failed step logs, blocking check verdicts, Keel PSI drift telemetry, breached `[contract.*]` rules, quarantined `[source.*]` rows, and downstream Blast Radius into ranked non-destructive remediations (`rollback_env`, `resume_run`, `stage_replay`, `inspect_quarantine`, `verify_contracts`).
+- **Interactive Copilot UI (`GET /copilot`) + API + MCP:** Ask questions with compiled SQL transparency and 1-click *Pin to Metrics Dashboard*, run Auto-Triage, and persist session history in MoDB (`POST /api/copilot/ask`, `POST /api/copilot/triage`, `GET /api/copilot/history`, `POST /api/copilot/clear`). Adds MCP tools `danaflow_ask_metrics`, `danaflow_triage_incident`, and `danaflow_recommend_remediation` (31 tools, 7 resources total).

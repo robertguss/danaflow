@@ -9,6 +9,7 @@ use Auth.Guard
 use Command
 use Engine.CiDiff
 use Engine.Contracts
+use Engine.Copilot
 use Engine.Dag
 use Engine.Executor
 use Engine.Ingest
@@ -45,6 +46,7 @@ api
   get "/metrics" Routes.show_metrics_studio
   get "/sources" Routes.show_sources_studio
   get "/contracts" Routes.show_contracts_studio
+  get "/copilot" Routes.show_copilot_studio
   get "/governance" Routes.show_governance_audit
 
   scope "/api"
@@ -80,6 +82,10 @@ api
     get "/contracts" Routes.api_list_contracts
     post "/contracts/verify" Routes.api_verify_contracts
     get "/contracts/blast-radius/:asset" Routes.api_blast_radius
+    post "/copilot/ask" Routes.api_copilot_ask
+    post "/copilot/triage" Routes.api_copilot_triage
+    get "/copilot/history" Routes.api_copilot_history
+    post "/copilot/clear" Routes.api_copilot_clear
     post "/ci-diff" Routes.api_ci_diff
     post "/governance/verify-ledger" Routes.api_verify_ledger
     post "/reload" Routes.api_reload_manifest
@@ -867,6 +873,98 @@ fn main(
     return c
   end
 
+  if sub == "ask"
+    e = eff_env(env, raw)
+    mp = manifest_for_cli(e, raw)
+    var q_opt = case flag_val(raw, "--question")
+      Some(s) if not s.trim.empty?: Some(s.trim)
+      Some(_) | None: None
+    end
+    var a_idx = 1
+    while a_idx < raw.size
+      tok = (raw.get(a_idx) or "").trim
+      if ["--manifest", "--env", "--venv", "--question"].contains?(tok)
+        a_idx += 2
+      else if tok.starts_with?("-") or tok.ends_with?(".toml")
+        a_idx += 1
+      else
+        if q_opt is None and not tok.empty?
+          q_opt = Some(tok)
+        end
+        a_idx += 1
+      end
+    end
+    q_txt = case q_opt
+      Some(v) if not v.trim.empty?: v.trim
+      Some(_) | None:
+        console.error("usage: danaflow ask \"<QUESTION>\" [MANIFEST] [--venv NAME]")
+        return 2
+    end
+    venv_opt = case flag_val(raw, "--venv")
+      Some(s) if not s.trim.empty?: Some(s.trim)
+      Some(_) | None: None
+    end
+    c = case Config.load_manifest(files.read_only, mp, e)
+      Error(ce):
+        console.error(Config.config_err_text(ce))
+        1
+      Ok(m):
+        case Copilot.ask_metrics(files, cmd, net, clock, e, m, q_txt, venv_opt, true, "cli:ask")
+          Error(ae):
+            console.error("ask failed: #{ae}")
+            1
+          Ok(rep):
+            console.print(rep.to_json.pretty)
+            0
+        end
+    end
+    return c
+  end
+
+  if sub == "triage"
+    e = eff_env(env, raw)
+    mp = manifest_for_cli(e, raw)
+    run_opt = case flag_val(raw, "--run")
+      Some(s) if not s.trim.empty?: Some(s.trim)
+      Some(_) | None: None
+    end
+    asset_opt = case flag_val(raw, "--asset")
+      Some(s) if not s.trim.empty?: Some(s.trim)
+      Some(_) | None: None
+    end
+    contract_opt = case flag_val(raw, "--contract")
+      Some(s) if not s.trim.empty?: Some(s.trim)
+      Some(_) | None: None
+    end
+    c = case Config.load_manifest(files.read_only, mp, e)
+      Error(ce):
+        console.error(Config.config_err_text(ce))
+        1
+      Ok(m):
+        case Copilot.triage_incident(
+          files,
+          cmd,
+          net,
+          clock,
+          e,
+          m,
+          run_opt,
+          asset_opt,
+          contract_opt,
+          true,
+          "cli:triage"
+        )
+          Error(te):
+            console.error("triage failed: #{te}")
+            1
+          Ok(dossier):
+            console.print(dossier.to_json.pretty)
+            0
+        end
+    end
+    return c
+  end
+
   if sub == "ci-diff"
     e = eff_env(env, raw)
     pr_opt = case flag_val(raw, "--github-pr")
@@ -967,6 +1065,7 @@ test "DanaFlow contracts, Inertia pages, background wave worker, Stage World pro
   assert ct_txt.contains?("\"component\":\"MetricsStudio\"")
   assert ct_txt.contains?("\"component\":\"SourcesStudio\"")
   assert ct_txt.contains?("\"component\":\"ContractsStudio\"")
+  assert ct_txt.contains?("\"component\":\"CopilotStudio\"")
   assert ct_txt.contains?("\"component\":\"Login\"")
 
   manifest_json = "{\"src/main.tsx\":{\"file\":\"static/app-1.js\",\"css\":[\"static/app-1.css\"],\"isEntry\":true}}"
@@ -1153,12 +1252,12 @@ test "DanaFlow contracts, Inertia pages, background wave worker, Stage World pro
   assert dash_list.status == 200
   assert (must_json_ok(dash_list).list_at("dashboards") or []).size == 1
 
-  # 5. MCP Protocol (28 tools + 7 resources + doctor, metrics & contracts tool calls)
+  # 5. MCP Protocol (31 tools + 7 resources + doctor, metrics, contracts & copilot tool calls)
   init_res = app.send(Api.post("/mcp").with_json(mcp_rpc(1, "initialize", Json.Object({}))))
   assert init_res.status == 200
   tools_res = app.send(Api.post("/mcp").with_json(mcp_rpc(2, "tools/list", Json.Object({}))))
   assert tools_res.status == 200
-  assert (must_json_ok(tools_res).list_at("result.tools") or []).size == 28
+  assert (must_json_ok(tools_res).list_at("result.tools") or []).size == 31
 
   res_res = app.send(Api.post("/mcp").with_json(mcp_rpc(3, "resources/list", Json.Object({}))))
   assert (must_json_ok(res_res).list_at("result.resources") or []).size == 7
@@ -1440,4 +1539,55 @@ test "DanaFlow contracts, Inertia pages, background wave worker, Stage World pro
     c_ct
   ) == 0
   assert (c_ct.printed.first or "").contains?("apiVersion: v3.0.0")
+
+  # 10. Copilot Studio (/copilot), Autonomous Triage, Session History/Clear & MCP tools
+  cop_page = app_ct.send(Api.get("/copilot").with_header("X-Inertia", "true"))
+  assert cop_page.status == 200
+  assert must_page_ok(cop_page).component == "CopilotStudio"
+
+  tr_api = app_ct.send(Api.post("/api/copilot/triage").with_json(Json.Object({})))
+  assert tr_api.status == 200
+  assert must_json_ok(tr_api).text_at("severity") == Some("healthy")
+  assert (must_json_ok(tr_api).text_at("message_id") or "").starts_with?("cop_")
+
+  hist_api = app_ct.send(Api.get("/api/copilot/history"))
+  assert hist_api.status == 200
+  assert (must_json_ok(hist_api).list_at("history") or []).size == 1
+
+  mcp_tr = app_ct.send(
+    Api.post("/mcp").with_json(
+      mcp_call(71, "danaflow_triage_incident", Json.Object({"asset_key": Json.String("stg_orders")}))
+    )
+  )
+  assert mcp_tr.status == 200
+  assert must_json_ok(mcp_tr).text_at("result.structuredContent.target_key") == Some("stg_orders")
+
+  mcp_rec = app_ct.send(
+    Api.post("/mcp").with_json(
+      mcp_call(
+        72,
+        "danaflow_recommend_remediation",
+        Json.Object({"asset_key": Json.String("stg_orders")})
+      )
+    )
+  )
+  assert mcp_rec.status == 200
+  assert (must_json_ok(mcp_rec).list_at("result.structuredContent.recommended_actions") or []).size >= 1
+
+  clr_api = app_ct.send(Api.post("/api/copilot/clear").with_json(Json.Object({})))
+  assert clr_api.status == 200
+  assert must_json_ok(clr_api).int_at("deleted") == Some(2)
+
+  c_tr = Console.fake()
+  assert main(
+    Args.of(["triage", "--asset", "stg_orders"]),
+    f_ct,
+    cmd_empty,
+    net_empty,
+    clk0,
+    rng0,
+    Env.of({}),
+    c_tr
+  ) == 0
+  assert (c_tr.printed.first or "").contains?("stg_orders")
 end

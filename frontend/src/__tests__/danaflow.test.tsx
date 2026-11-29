@@ -4,6 +4,7 @@ import type { ReactNode } from "react";
 import AssetDetail from "../pages/AssetDetail";
 import AssetGraph from "../pages/AssetGraph";
 import ContractsStudio from "../pages/ContractsStudio";
+import CopilotStudio from "../pages/CopilotStudio";
 import GovernanceAudit from "../pages/GovernanceAudit";
 import Login from "../pages/Login";
 import MetricsStudio from "../pages/MetricsStudio";
@@ -14,6 +15,7 @@ import type {
   AssetDetailPageProps,
   AssetGraphPageProps,
   ContractsStudioPageProps,
+  CopilotStudioPageProps,
   GovernanceAuditPageProps,
   LoginPageProps,
   MetricsStudioPageProps,
@@ -844,6 +846,214 @@ describe("DanaFlow Inertia pages", () => {
     fireEvent.click(screen.getByRole("button", { name: "Export ODCS v3 YAML" }));
     await waitFor(() => {
       expect(screen.getByTestId("odcs-yaml-preview").textContent).toContain("apiVersion: v3.0.0");
+    });
+  });
+
+  it("renders CopilotStudio, asks governed metric questions with FERPA notice & SQL, triages incidents, and clears history", async () => {
+    let curHistory = [
+      {
+        id: "cop_000001",
+        mode: "ask",
+        question: "Initial count?",
+        answer: "28 rows",
+        planner_mode: "deterministic",
+        metric_key: "enrollment_count",
+        result_json: "{}",
+        actions_json: "[]",
+        virtual_env: "prod",
+        created_by: "local@danaflow.dev",
+        created_at: "2026-11-29T12:00:00Z",
+      },
+    ];
+
+    const fetchMock = vi.fn(async (url: string) => {
+      if (url === "/api/copilot/ask") {
+        curHistory = [
+          {
+            id: "cop_000002",
+            mode: "ask",
+            question: "Average GPA by department for 2026SP",
+            answer: "Average GPA (avg_gpa) returned 1 row(s); top result department=Systematic Theology: 3.65",
+            planner_mode: "deterministic",
+            metric_key: "avg_gpa",
+            result_json: "{}",
+            actions_json: "[]",
+            virtual_env: "prod",
+            created_by: "local@danaflow.dev",
+            created_at: "2026-11-29T12:05:00Z",
+          },
+          ...curHistory,
+        ];
+        return {
+          ok: true,
+          json: async () => ({
+            question: "Average GPA by department for 2026SP",
+            answer: "Average GPA (avg_gpa) returned 1 row(s); top result department=Systematic Theology: 3.65",
+            planner_mode: "deterministic",
+            confidence: "high",
+            intent: {
+              metric_key: "avg_gpa",
+              dimensions: ["department"],
+              chart_type: "bar",
+              explanation: "Matched avg_gpa",
+            },
+            query_result: {
+              metric_key: "avg_gpa",
+              label: "Average GPA",
+              asset_key: "stg_enrollments",
+              format: "decimal",
+              relation: "stg_enrollments",
+              dialect: "sqlite",
+              dimensions: ["department"],
+              min_group_size_enforced: 10,
+              suppressed_groups: 2,
+              privacy_tags: ["ferpa"],
+              certified: true,
+              compiled_sql: "SELECT department, AVG(gpa) AS metric_value, COUNT(*) AS group_size FROM stg_enrollments WHERE term = '2026SP' GROUP BY department HAVING COUNT(*) >= 10;",
+              rows: [{ department: "Systematic Theology", metric_value: 3.65, group_size: 12 }],
+            },
+            privacy_notice: "FERPA k-anonymity k>=10 enforced (2 small group(s) suppressed).",
+            suggested_actions: [
+              {
+                id: "pin_avg_gpa",
+                kind: "pin_dashboard",
+                title: "Pin 'Average GPA' to Dashboard",
+                description: "Save card",
+                risk: "safe",
+                method: "POST",
+                endpoint: "/api/dashboards",
+                payload_json: "{\"title\":\"Average GPA\",\"metric_key\":\"avg_gpa\"}",
+                cli_command: "danaflow query avg_gpa",
+              },
+            ],
+            ledger_verified: true,
+            ledger_tip_hash: "abc123",
+            message_id: "cop_000002",
+          }),
+        };
+      }
+      if (url === "/api/copilot/triage") {
+        return {
+          ok: true,
+          json: async () => ({
+            target_kind: "contract",
+            target_key: "stg_enrollments_sla",
+            severity: "critical",
+            health_status: "degraded",
+            root_cause: "Contract violation on [stg_enrollments_sla]: Column 'gpa' exceeds range 0.0..4.0",
+            summary: "[CRITICAL] Contract breach",
+            failed_run_id: null,
+            failed_steps: [],
+            breached_contracts: ["stg_enrollments_sla"],
+            quarantined_sources: ["raw_scholarships"],
+            drift_psi_signals: [],
+            evidence: [
+              {
+                kind: "contract_breached",
+                source: "stg_enrollments_sla",
+                severity: "critical",
+                summary: "Column 'gpa' has 5 row(s) outside range 0.0..4.0",
+              },
+            ],
+            blast_radius: {
+              asset_key: "stg_enrollments",
+              downstream_assets: ["retention_cohorts"],
+              impacted_metrics: ["avg_gpa"],
+              impacted_dashboards: [],
+              impacted_consumers: ["ir-team"],
+              privacy_tags: ["ferpa"],
+              total_impacted_objects: 2,
+            },
+            prior_green_snapshot: 1,
+            active_env: "prod",
+            recommended_actions: [
+              {
+                id: "rollback_prod_v1",
+                kind: "rollback_env",
+                title: "Rollback 'prod' to Last Green v1",
+                description: "Restore snapshot v1",
+                risk: "low",
+                method: "POST",
+                endpoint: "/api/virtual-envs/rollback",
+                payload_json: "{\"env_name\":\"prod\",\"version\":1}",
+                cli_command: "danaflow rollback --version 1 --env prod",
+              },
+            ],
+            ledger_verified: true,
+            ledger_tip_hash: "abc123",
+            generated_at: "2026-11-29T12:06:00Z",
+            message_id: "cop_000003",
+          }),
+        };
+      }
+      if (url === "/api/copilot/history") {
+        return { ok: true, json: async () => ({ history: curHistory }) };
+      }
+      if (url === "/api/copilot/clear") {
+        curHistory = [];
+        return { ok: true, json: async () => ({ ok: true, deleted: 2 }) };
+      }
+      return { ok: true, json: async () => ({ ok: true }) };
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const props: CopilotStudioPageProps = {
+      ...sharedBase,
+      active_env: "prod",
+      llm_configured: false,
+      failed_runs: 0,
+      breached_contracts: 1,
+      quarantined_sources: 1,
+      ledger_verified: true,
+      ledger_tip_hash: "abc12345",
+      metrics: [
+        {
+          key: "avg_gpa",
+          label: "Average GPA",
+          asset: "stg_enrollments",
+          format: "decimal",
+          dimensions: ["department", "term"],
+          time_dimension: "term",
+          min_group_size: 10,
+        },
+      ],
+      history: curHistory,
+    };
+
+    render(<CopilotStudio {...props} />);
+    expect(screen.getByText(/Governed AI Analyst & Autonomous Incident Copilot/)).toBeTruthy();
+
+    fireEvent.change(screen.getByLabelText("Ask a governed question"), {
+      target: { value: "Average GPA by department for 2026SP" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Ask DanaFlow" }));
+
+    await waitFor(() => {
+      expect(screen.getByTestId("copilot-ask-result")).toBeTruthy();
+    });
+    expect(screen.getByTestId("copilot-privacy-notice").textContent).toContain("k>=10 enforced");
+    expect(screen.getByText("Systematic Theology")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Show Governed SQL" }));
+    expect(screen.getByTestId("copilot-compiled-sql").textContent).toContain("HAVING COUNT(*) >= 10");
+
+    fireEvent.click(screen.getByRole("button", { name: "Run Auto-Triage" }));
+    await waitFor(() => {
+      expect(screen.getByTestId("copilot-triage-dossier")).toBeTruthy();
+    });
+    expect(screen.getByText(/retention_cohorts/)).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Run Action" }));
+    await waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledWith(
+        "/api/virtual-envs/rollback",
+        expect.objectContaining({ method: "POST" }),
+      );
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Clear History" }));
+    await waitFor(() => {
+      expect(screen.getByText("No copilot interactions persisted yet.")).toBeTruthy();
     });
   });
 });

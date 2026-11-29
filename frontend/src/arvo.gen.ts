@@ -227,10 +227,50 @@ export interface ContractsStudioProps {
 
 export type ContractsStudioPageProps = ContractsStudioProps & SharedProps;
 
+export interface CopilotMessageRecord {
+  id: string;
+  mode: string;
+  question: string;
+  answer: string;
+  planner_mode: string;
+  metric_key: string | null;
+  result_json: string;
+  actions_json: string;
+  virtual_env: string;
+  created_by: string;
+  created_at: string;
+}
+
+export interface CopilotMetricHint {
+  key: string;
+  label: string;
+  asset: string;
+  format: string;
+  dimensions: string[];
+  time_dimension: string | null;
+  min_group_size: number;
+}
+
+export interface CopilotStudioProps {
+  project_name: string;
+  active_env: string;
+  llm_configured: boolean;
+  failed_runs: number;
+  breached_contracts: number;
+  quarantined_sources: number;
+  ledger_verified: boolean;
+  ledger_tip_hash: string;
+  metrics: CopilotMetricHint[];
+  history: CopilotMessageRecord[];
+}
+
+export type CopilotStudioPageProps = CopilotStudioProps & SharedProps;
+
 export interface ArvoPagePropsMap {
   AssetDetail: AssetDetailPageProps;
   AssetGraph: AssetGraphPageProps;
   ContractsStudio: ContractsStudioPageProps;
+  CopilotStudio: CopilotStudioPageProps;
   GovernanceAudit: GovernanceAuditPageProps;
   Login: LoginPageProps;
   MetricsStudio: MetricsStudioPageProps;

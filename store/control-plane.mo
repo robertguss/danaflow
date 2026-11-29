@@ -60,7 +60,10 @@ record_source_sync,
 reset_source_watermark,
 list_contract_statuses,
 get_contract_status,
-upsert_contract_status
+upsert_contract_status,
+list_copilot_messages,
+record_copilot_message,
+clear_copilot_messages
 
 use Arvo.Modb.Search
 use Engine.Cron
@@ -82,6 +85,7 @@ use Store.Schema{
   AuditItem,
   CheckRecord,
   ContractStatusRecord,
+  CopilotMessageRecord,
   DashboardCardRecord,
   ObservationRecord,
   PartitionStateRecord,
@@ -101,6 +105,7 @@ use Store.Schema{
   assets_table,
   check_results_table,
   contracts_table,
+  copilot_table,
   counters_table,
   dashboards_table,
   ledger_schema,
@@ -3208,6 +3213,135 @@ fn upsert_contract_status(
   )
 end
 
+## Lists persisted Copilot Q&A and triage records newest-first (`ReadFiles`-only).
+fn list_copilot_messages(
+  rf: ReadFiles,
+  path: Text,
+  limit: Int
+) : Result(List(CopilotMessageRecord), StoreError)
+  return Ok([]) if not rf.exists?(path)
+  safe_lim = if limit <= 0: 30 else: limit
+  rows = try Ledger.read_locked(
+    rf,
+    path,
+    ledger_schema(),
+    map_ledger,
+    fn(db)
+      pairs = try Table.all(Ledger.store(db), copilot_table()).map_error(map_table)
+      Ok(pairs.map(fn(p) p.1 end))
+    end
+  )
+  Ok(rows.sort_by_desc(fn(r) r.id end).take(safe_lim))
+end
+
+## Records a governed Copilot Q&A or incident triage dossier into the hash-chained MoDB Ledger.
+fn record_copilot_message(
+  files: Files,
+  path: Text,
+  clock: Clock,
+  mode: Text,
+  question: Text,
+  answer: Text,
+  planner_mode: Text,
+  metric_key_opt: Option(Text),
+  result_json: Text,
+  actions_json: Text,
+  virtual_env: Text,
+  principal: Text
+) : Result(CopilotMessageRecord, StoreError)
+  now = clock.now
+  clean_mode = if mode.trim == "triage": "triage" else: "ask"
+  Ledger.locked(
+    files,
+    path,
+    ledger_schema(),
+    now,
+    map_ledger,
+    fn(db)
+      seq = (try Table.get(Ledger.store(db), counters_table(), "next_copilot_seq").map_error(map_table)) or
+        1
+      rec = CopilotMessageRecord(
+        id: "cop_#{pad_seq6(seq)}",
+        mode: clean_mode,
+        question: question.trim,
+        answer: answer.trim,
+        planner_mode: planner_mode,
+        metric_key: metric_key_opt,
+        result_json: if result_json.trim.empty?: "{}" else: result_json,
+        actions_json: if actions_json.trim.empty?: "[]" else: actions_json,
+        virtual_env: virtual_env,
+        created_by: principal,
+        created_at: now.to_text
+      )
+      meta = Ledger.WriteMeta(
+        principal: principal,
+        action: "copilot.#{clean_mode}",
+        reason: "copilot #{clean_mode}: #{Text.from_chars(rec.question.chars.take(80))}",
+        at: now
+      )
+      (_db2, out) = try Ledger.transact(
+        db,
+        meta,
+        "copilot.#{clean_mode} (#{rec.id})",
+        Json.Object({
+          "id": Json.String(rec.id),
+          "mode": Json.String(clean_mode),
+          "planner_mode": Json.String(planner_mode),
+          "virtual_env": Json.String(virtual_env)
+        }),
+        map_ledger,
+        fn(tx)
+          t1 = try Table.put(tx, copilot_table(), rec.id, rec).map_error(map_table)
+          t2 = try Table.put(t1, counters_table(), "next_copilot_seq", seq + 1).map_error(map_table)
+          Ok((t2, rec))
+        end
+      )
+      Ok(out)
+    end
+  )
+end
+
+## Clears all persisted Copilot session messages in one audited MoDB transaction.
+fn clear_copilot_messages(files: Files, path: Text, clock: Clock, principal: Text) : Result(
+  Int,
+  StoreError
+)
+  return Ok(0) if not files.read_only.exists?(path)
+  now = clock.now
+  Ledger.locked(
+    files,
+    path,
+    ledger_schema(),
+    now,
+    map_ledger,
+    fn(db)
+      pairs = try Table.all(Ledger.store(db), copilot_table()).map_error(map_table)
+      return Ok(0) if pairs.empty?
+      meta = Ledger.WriteMeta(
+        principal: principal,
+        action: "copilot.clear",
+        reason: "clear #{pairs.size} copilot session record(s)",
+        at: now
+      )
+      (_db2, removed) = try Ledger.transact(
+        db,
+        meta,
+        "copilot.clear (#{pairs.size} records)",
+        Json.Object({"deleted": Json.int(pairs.size)}),
+        map_ledger,
+        fn(tx)
+          var cur_tx = tx
+          for p in pairs
+            cur_tx = try Table.delete(cur_tx, copilot_table(), p.0).map_error(map_table)
+          end
+          Ok((cur_tx, pairs.size))
+        end
+      )
+      Ok(removed)
+    end
+  )
+end
+
 fn must_ok_cp(res: Result(T, StoreError)) : T
   case res
     Ok(v): v
@@ -3506,4 +3640,45 @@ test "ControlPlane sync_manifest is idempotent, preserves cached introspection, 
   assert listed_c.size == 1
   got_c = must_ok_cp(get_contract_status(files.read_only, dbp, "stg_sla")) or stop "get contract"
   assert got_c.status == "pass"
+
+  # Copilot session persistence & clear round-trip
+  cm1 = must_ok_cp(
+    record_copilot_message(
+      files,
+      dbp,
+      clk2,
+      "ask",
+      "Average GPA by department?",
+      "Returned 2 groups cleanly.",
+      "deterministic",
+      Some("avg_gpa"),
+      "{}",
+      "[]",
+      "prod",
+      "test"
+    )
+  )
+  cm2 = must_ok_cp(
+    record_copilot_message(
+      files,
+      dbp,
+      clk2,
+      "triage",
+      "Auto-triage",
+      "Detected 1 breach",
+      "deterministic",
+      None,
+      "{}",
+      "[]",
+      "prod",
+      "test"
+    )
+  )
+  cmsgs = must_ok_cp(list_copilot_messages(files.read_only, dbp, 10))
+  assert cmsgs.size == 2
+  assert (cmsgs.first or stop "cm2").id == cm2.id
+  assert cm1.mode == "ask"
+  cleared_n = must_ok_cp(clear_copilot_messages(files, dbp, clk2, "test"))
+  assert cleared_n == 2
+  assert must_ok_cp(list_copilot_messages(files.read_only, dbp, 10)).empty?
 end

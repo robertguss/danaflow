@@ -1,5 +1,5 @@
 ## Streamable HTTP MCP (2025-03-26) control-plane server built on `Arvo.Mcp`.
-## Exposes 28 inspection/planning/ingestion/metrics/contracts/ci-diff/stage/execution tools and 7 resources with live SSE sync.
+## Exposes 31 inspection/planning/ingestion/metrics/contracts/copilot/ci-diff/stage/execution tools and 7 resources with live SSE sync.
 module Mcp.Server
 expose server_info,
 tool_defs,
@@ -13,6 +13,7 @@ use Auth.Guard
 use Command
 use Engine.CiDiff
 use Engine.Contracts
+use Engine.Copilot
 use Engine.Dag
 use Engine.Executor
 use Engine.Ingest
@@ -357,6 +358,44 @@ fn tool_defs() : List(Mcp.ToolDef)
           "asset_key": str_prop("Source/model asset key to trace downstream impact for")
         },
         ["asset_key"]
+      ),
+      read_only?: true
+    ),
+    Mcp.ToolDef(
+      name: "danaflow_ask_metrics",
+      description: "Translate a natural-language question into a governed [metric.*] query enforcing FERPA k-anonymity (zero raw PII accessed).",
+      input_schema: Mcp.object_schema(
+        {
+          "question": str_prop("Natural-language analytical question (e.g. 'Average GPA by department for 2026SP')"),
+          "virtual_env": str_prop("Optional Virtual Env override (default active env e.g. prod)")
+        },
+        ["question"]
+      ),
+      read_only?: true
+    ),
+    Mcp.ToolDef(
+      name: "danaflow_triage_incident",
+      description: "Correlate failed runs, breached contracts, quarantined ingestion rows, Keel PSI drift, and downstream Blast Radius into an Incident Dossier.",
+      input_schema: Mcp.object_schema(
+        {
+          "run_id": str_prop("Optional run ID to inspect"),
+          "asset_key": str_prop("Optional asset key to scope triage"),
+          "contract_key": str_prop("Optional contract key to scope triage")
+        },
+        []
+      ),
+      read_only?: true
+    ),
+    Mcp.ToolDef(
+      name: "danaflow_recommend_remediation",
+      description: "Return ranked, non-destructive remediation proposals (rollback, stage replay, resume, quarantine inspection) for an active failure or breach.",
+      input_schema: Mcp.object_schema(
+        {
+          "run_id": str_prop("Optional run ID"),
+          "asset_key": str_prop("Optional asset key"),
+          "contract_key": str_prop("Optional contract key")
+        },
+        []
       ),
       read_only?: true
     )
@@ -1219,6 +1258,96 @@ fn handle_mcp(
           "Blast radius for '#{ak}': #{blast.downstream_assets.size} downstream asset(s), #{blast.impacted_metrics.size} metric(s), #{blast.impacted_dashboards.size} dashboard(s), consumers=[#{blast.impacted_consumers.join(", ")}].",
           Some(blast.to_json)
         )
+      else if name == "danaflow_ask_metrics"
+        q = case req_text(args, "question")
+          Ok(v): v
+          Error(e): return Mcp.tool_error(rpc_id, e)
+        end
+        m = case Config.load_manifest(rf, Runner.manifest_path(env), env)
+          Ok(man): man
+          Error(ce): return Mcp.tool_error(rpc_id, Config.config_err_text(ce))
+        end
+        case Copilot.ask_metrics(
+          files,
+          cmd,
+          net,
+          clock,
+          env,
+          m,
+          q,
+          args.text_at("virtual_env"),
+          true,
+          "mcp"
+        )
+          Error(e): Mcp.tool_error(rpc_id, e)
+          Ok(rep):
+            resp = Mcp.tool_ok(rpc_id, "#{rep.answer} | #{rep.privacy_notice}", Some(rep.to_json))
+            publish_live(resp, "mcp.copilot_asked")
+        end
+      else if name == "danaflow_triage_incident"
+        m = case Config.load_manifest(rf, Runner.manifest_path(env), env)
+          Ok(man): man
+          Error(ce): return Mcp.tool_error(rpc_id, Config.config_err_text(ce))
+        end
+        case Copilot.triage_incident(
+          files,
+          cmd,
+          net,
+          clock,
+          env,
+          m,
+          args.text_at("run_id"),
+          args.text_at("asset_key"),
+          args.text_at("contract_key"),
+          true,
+          "mcp"
+        )
+          Error(e): Mcp.tool_error(rpc_id, e)
+          Ok(dossier):
+            resp = Mcp.tool_ok(rpc_id, dossier.summary, Some(dossier.to_json))
+            publish_live(resp, "mcp.copilot_triaged")
+        end
+      else if name == "danaflow_recommend_remediation"
+        m = case Config.load_manifest(rf, Runner.manifest_path(env), env)
+          Ok(man): man
+          Error(ce): return Mcp.tool_error(rpc_id, Config.config_err_text(ce))
+        end
+        case Copilot.triage_incident(
+          files,
+          cmd,
+          net,
+          clock,
+          env,
+          m,
+          args.text_at("run_id"),
+          args.text_at("asset_key"),
+          args.text_at("contract_key"),
+          false,
+          "mcp"
+        )
+          Error(e): Mcp.tool_error(rpc_id, e)
+          Ok(dossier):
+            out_j = Json.Object({
+              "target_kind": Json.String(dossier.target_kind),
+              "target_key": Json.String(dossier.target_key),
+              "severity": Json.String(dossier.severity),
+              "root_cause": Json.String(dossier.root_cause),
+              "prior_green_snapshot": case dossier.prior_green_snapshot
+                Some(v): Json.int(v)
+                None: Json.Null
+              end,
+              "blast_radius": case dossier.blast_radius
+                Some(b): b.to_json
+                None: Json.Null
+              end,
+              "recommended_actions": dossier.recommended_actions.to_json
+            })
+            Mcp.tool_ok(
+              rpc_id,
+              "Recommended #{dossier.recommended_actions.size} safe remediation action(s) for #{dossier.target_key} (#{dossier.severity}).",
+              Some(out_j)
+            )
+        end
       else
         Mcp.tool_error(rpc_id, "unknown tool '#{name}'")
       end
