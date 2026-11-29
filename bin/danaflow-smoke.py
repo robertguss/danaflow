@@ -46,9 +46,17 @@ AUTH_STRIP_VARS = (
 COPY_IGNORE_NAMES = {
     ".danaflow",
     ".git",
+    ".deps",
+    ".venv",
+    "venv",
+    ".ruff_cache",
+    ".mypy_cache",
     "node_modules",
     "exports",
     "public",
+    "target",
+    "dist",
+    "build",
     "__pycache__",
     ".pytest_cache",
 }
@@ -162,7 +170,7 @@ def http_request(
     method: str = "GET",
     headers: dict[str, str] | None = None,
     body: bytes | None = None,
-    timeout: float = 10.0,
+    timeout: float = 30.0,
 ) -> tuple[int, Any, bytes]:
     req = urllib.request.Request(url, data=body, method=method, headers=headers or {})
     try:
@@ -468,6 +476,7 @@ def check_session_login_and_csrf(
         f"{base_url}/api/reload",
         method="POST",
         headers={"Cookie": cookie_hdr, "X-XSRF-TOKEN": xsrf_val},
+        timeout=60.0,
     )
     reload_json = parse_json_bytes(b_reload) if st_with_csrf == 200 else {}
     reloaded = reload_json.get("reloaded") is True

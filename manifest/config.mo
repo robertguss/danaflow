@@ -1039,7 +1039,9 @@ fn parse_sources(
             description: desc,
             owner: own,
             kind: SourceAsset(source_key: skey, connector: conn),
-            deps: [],
+            deps: Toml.obj_str_list(tbl, "deps").map(fn(d) d.trim end).filter(
+              fn(d) not d.empty? end
+            ).unique,
             partitions: None,
             schedule: sched,
             materialization: if wmode == "view": View else: Table,
@@ -1999,4 +2001,26 @@ test "load_manifest handles includes, env expansion, runkeel/dbt import, and sca
     "[source.s]\nkind = \"rest\"\nurl = \"https://example.com\"\nwrite_mode = \"view\"\n",
     Env.of({})
   ) is Error(_)
+
+  m_src_deps = case parse_manifest_text(
+    """
+    [project]
+    name = "source-deps-test"
+
+    [asset.produce_parquet]
+    cmd = "echo ok"
+
+    [source.parquet_view]
+    kind = "parquet"
+    path = ".danaflow/out.parquet"
+    write_mode = "view"
+    deps = ["produce_parquet"]
+    """,
+    Env.of({})
+  )
+    Ok(v): v
+    Error(_ce): stop "source deps test failed"
+  end
+  a_pv = m_src_deps.assets.find(fn(a) a.key == "parquet_view" end) or stop "parquet_view"
+  assert a_pv.deps == ["produce_parquet"]
 end
