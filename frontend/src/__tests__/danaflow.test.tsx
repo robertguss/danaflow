@@ -146,6 +146,7 @@ describe("DanaFlow Inertia pages", () => {
 
     fireEvent.click(screen.getByText("Connect AI"));
     expect(screen.getByText("Connect Coding Agents (MCP 2025-03-26)")).toBeTruthy();
+    expect(screen.getByText(/33 governance-safe tools/)).toBeTruthy();
     fireEvent.click(screen.getByText("Close"));
 
     fireEvent.click(screen.getByText("gpa [ferpa]"));
@@ -154,8 +155,21 @@ describe("DanaFlow Inertia pages", () => {
     });
   });
 
-  it("renders AssetDetail and selects missing partitions for backfill", async () => {
-    const fetchMock = vi.fn().mockResolvedValue({ ok: true, json: async () => ({ runs: [] }) });
+  it("renders AssetDetail, selects missing partitions for backfill, and exports Parquet", async () => {
+    const fetchMock = vi.fn().mockImplementation(async (url: string) => {
+      if (url.includes("/export-parquet")) {
+        return {
+          ok: true,
+          json: async () => ({
+            ok: true,
+            output: ".danaflow/exports/stg_enrollments.parquet",
+            row_count: 120,
+            size_bytes: 2048,
+          }),
+        };
+      }
+      return { ok: true, json: async () => ({ runs: [] }) };
+    });
     vi.stubGlobal("fetch", fetchMock);
 
     const props: AssetDetailPageProps = {
@@ -207,6 +221,14 @@ describe("DanaFlow Inertia pages", () => {
       "http://127.0.0.1:8080/explorer?asset=stg_enrollments",
     );
     expect(dbLink.getAttribute("href")).toContain("from=danaflow");
+    fireEvent.click(screen.getByText("Export Parquet"));
+    await waitFor(() => {
+      expect(
+        screen.getByText(
+          "Exported Parquet -> .danaflow/exports/stg_enrollments.parquet (120 rows, 2048 B)",
+        ),
+      ).toBeTruthy();
+    });
     fireEvent.click(screen.getByText("Select Missing"));
     fireEvent.click(screen.getByText("Backfill Selected (1)"));
     await waitFor(() => {

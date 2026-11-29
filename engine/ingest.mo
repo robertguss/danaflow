@@ -68,19 +68,12 @@ fn pg_helper_path(env: Env) : Text
   root_script_path(env, "bin/danaflow-pg.py")
 end
 
+fn duckdb_helper_path(env: Env) : Text
+  root_script_path(env, "bin/danaflow-duckdb.py")
+end
+
 fn sqlite_path_from_uri(uri: Text) : Option(Text)
-  clean = uri.trim
-  if clean.starts_with?("sqlite:///")
-    clean.drop_prefix("sqlite:///")
-  else if clean.starts_with?("sqlite://")
-    clean.drop_prefix("sqlite://")
-  else if clean.starts_with?("sqlite:")
-    clean.drop_prefix("sqlite:")
-  else if clean.ends_with?(".sqlite") or clean.ends_with?(".db") or clean.ends_with?(".sqlite3")
-    Some(clean)
-  else
-    None
-  end
+  Venv.sqlite_path_from_uri(uri)
 end
 
 fn resolve_source_target_db(m: Manifest, s: SourceDef, env_name: Text) : (Text, Text)
@@ -101,12 +94,12 @@ fn resolve_source_target_db(m: Manifest, s: SourceDef, env_name: Text) : (Text, 
         None: "sqlite://.danaflow/warehouse.sqlite"
       end
   end
-  dialect = if uri.contains?("postgres"): "postgres" else: "sqlite"
+  dialect = Venv.dialect_from_uri(uri)
   (uri, dialect)
 end
 
 fn resolve_relation_name(venv: Text, raw_target: Text, dialect: Text) : Text
-  if dialect == "postgres" and raw_target.contains?(".") and venv == "prod"
+  if (dialect == "postgres" or dialect == "duckdb") and raw_target.contains?(".") and venv == "prod"
     raw_target
   else
     Venv.env_view_name(venv, raw_target, dialect)
@@ -486,9 +479,22 @@ fn preview_quarantine(
   end
   sql = "SELECT _df_source_key, _df_run_id, _df_ingested_at, _df_quarantine_reason, _df_raw_payload FROM #{qrel} ORDER BY _df_ingested_at DESC LIMIT #{lim};"
 
-  res = case sqlite_path_from_uri(uri)
-    Some(sq_path):
-      if not rf.exists?(sq_path)
+  res = if dialect == "sqlite"
+    sq_path = sqlite_path_from_uri(uri) or ".danaflow/warehouse.sqlite"
+    if not rf.exists?(sq_path)
+      return Ok(
+        Json.Object({
+          "source_key": Json.String(s.key),
+          "quarantine_relation": Json.String(qrel),
+          "dialect": Json.String(dialect),
+          "rows": Json.Array([])
+        })
+      )
+    end
+    Proc.run_proc(cmd, net, env, wrapper, "sqlite3", ["-json", sq_path, sql], 15)
+  else if dialect == "duckdb"
+    case Venv.duckdb_path_from_uri(uri)
+      Some(dk_path) if not dk_path.empty? and not dk_path.starts_with?(":memory:") and not dk_path.starts_with?("md:") and not rf.exists?(dk_path):
         return Ok(
           Json.Object({
             "source_key": Json.String(s.key),
@@ -497,18 +503,27 @@ fn preview_quarantine(
             "rows": Json.Array([])
           })
         )
-      end
-      Proc.run_proc(cmd, net, env, wrapper, "sqlite3", ["-json", sq_path, sql], 15)
-    None:
-      Proc.run_proc(
-        cmd,
-        net,
-        env,
-        wrapper,
-        "python3",
-        [pg_helper_path(env), "query-json", "--uri", uri, "--sql", sql],
-        15
-      )
+      Some(_) | None: Unit
+    end
+    Proc.run_proc(
+      cmd,
+      net,
+      env,
+      wrapper,
+      "python3",
+      [duckdb_helper_path(env), "query-json", "--uri", uri, "--sql", sql],
+      20
+    )
+  else
+    Proc.run_proc(
+      cmd,
+      net,
+      env,
+      wrapper,
+      "python3",
+      [pg_helper_path(env), "query-json", "--uri", uri, "--sql", sql],
+      15
+    )
   end
 
   secrets = Scrub.collect_env_secrets(env, m.discovered_secret_vars)
@@ -521,7 +536,7 @@ fn preview_quarantine(
           secrets
         )
         low = msg.ascii_lowercase
-        if low.contains?("no such table") or low.contains?("does not exist")
+        if low.contains?("no such table") or low.contains?("does not exist") or low.contains?("catalog error")
           return Ok(
             Json.Object({
               "source_key": Json.String(s.key),

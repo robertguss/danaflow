@@ -81,7 +81,28 @@ fn forwarded_env_vars(env: Env) : Json
     "DANAFLOW_ENV",
     "DANAFLOW_MANIFEST",
     "DANAFLOW_DB_PATH",
-    "WTS_LAKE_PG_URI"
+    "WTS_LAKE_PG_URI",
+    "DANAFLOW_DUCKDB_BIN",
+    "DANAFLOW_S3_ENDPOINT",
+    "DANAFLOW_S3_REGION",
+    "DANAFLOW_S3_ACCESS_KEY_ID",
+    "DANAFLOW_S3_SECRET_ACCESS_KEY",
+    "DANAFLOW_S3_SESSION_TOKEN",
+    "DANAFLOW_S3_URL_STYLE",
+    "DANAFLOW_S3_USE_SSL",
+    "AWS_REGION",
+    "AWS_DEFAULT_REGION",
+    "AWS_ENDPOINT_URL",
+    "AWS_ACCESS_KEY_ID",
+    "AWS_SECRET_ACCESS_KEY",
+    "AWS_SESSION_TOKEN",
+    "R2_ENDPOINT",
+    "R2_ACCOUNT_ID",
+    "R2_ACCESS_KEY_ID",
+    "R2_SECRET_ACCESS_KEY",
+    "S3_ENDPOINT",
+    "S3_ACCESS_KEY_ID",
+    "S3_SECRET_KEY"
   ]
     case env.get(k)
       Some(v) if not v.empty?:

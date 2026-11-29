@@ -38,6 +38,8 @@ const MCP_TOOLS = [
   "danaflow_ask_metrics",
   "danaflow_triage_incident",
   "danaflow_recommend_remediation",
+  "danaflow_export_parquet",
+  "danaflow_inspect_parquet",
 ];
 
 const MCP_RESOURCES = [

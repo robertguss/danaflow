@@ -1,6 +1,6 @@
-## Governed Semantic Layer SQL Compiler & Executor: compiles declarative `[metric.*]`
-## queries against Virtual Data Environments (`prod`, `pr_*`) with strict allowlisted
-## dimensions/filters and mandatory FERPA/k-anonymity (`HAVING COUNT(*) >= k`) enforcement.
+## Compiles and executes declarative `[metric.*]` queries against Virtual Data Environments
+## (`prod`, `pr_*`) on SQLite, DuckDB, or PostgreSQL with strict allowlisted dimensions/filters
+## and mandatory FERPA/k-anonymity (`HAVING COUNT(*) >= k`) enforcement.
 module Engine.Metrics
 expose MetricFilter(..),
 MetricQueryRequest(..),
@@ -274,18 +274,7 @@ fn compile_metric_query(
 end
 
 fn sqlite_path_from_uri(uri: Text) : Option(Text)
-  clean = uri.trim
-  if clean.starts_with?("sqlite:///")
-    clean.drop_prefix("sqlite:///")
-  else if clean.starts_with?("sqlite://")
-    clean.drop_prefix("sqlite://")
-  else if clean.starts_with?("sqlite:")
-    clean.drop_prefix("sqlite:")
-  else if clean.ends_with?(".sqlite") or clean.ends_with?(".db") or clean.ends_with?(".sqlite3")
-    Some(clean)
-  else
-    None
-  end
+  Venv.sqlite_path_from_uri(uri)
 end
 
 fn resolve_asset_db(m: Manifest, asset: AssetDef, env_name: Text) : (Text, Text)
@@ -316,7 +305,10 @@ fn resolve_asset_db(m: Manifest, asset: AssetDef, env_name: Text) : (Text, Text)
         None: "sqlite://.danaflow/warehouse.sqlite"
       end
   end
-  dialect = if uri.contains?("postgres")
+  uri_dial = Venv.dialect_from_uri(uri)
+  dialect = if uri_dial == "duckdb"
+    "duckdb"
+  else if uri_dial == "postgres"
     "postgres"
   else
     case asset.kind
@@ -337,19 +329,30 @@ fn run_sql_json_rows(
   uri: Text,
   sql_txt: Text
 ) : Result(List(Json), Text)
-  res = case sqlite_path_from_uri(uri)
-    Some(sq_path):
-      Proc.run_proc(cmd, net, env, wrapper, "sqlite3", ["-json", sq_path, sql_txt], 20)
-    None:
-      Proc.run_proc(
-        cmd,
-        net,
-        env,
-        wrapper,
-        "python3",
-        [Executor.pg_helper_path(env), "query-json", "--uri", uri, "--sql", sql_txt],
-        20
-      )
+  dial = Venv.dialect_from_uri(uri)
+  res = if dial == "sqlite"
+    sq_path = Venv.sqlite_path_from_uri(uri) or ".danaflow/warehouse.sqlite"
+    Proc.run_proc(cmd, net, env, wrapper, "sqlite3", ["-json", sq_path, sql_txt], 20)
+  else if dial == "duckdb"
+    Proc.run_proc(
+      cmd,
+      net,
+      env,
+      wrapper,
+      "python3",
+      [Executor.duckdb_helper_path(env), "query-json", "--uri", uri, "--sql", sql_txt],
+      25
+    )
+  else
+    Proc.run_proc(
+      cmd,
+      net,
+      env,
+      wrapper,
+      "python3",
+      [Executor.pg_helper_path(env), "query-json", "--uri", uri, "--sql", sql_txt],
+      20
+    )
   end
   case res
     Error(ce): Error("failed executing metric query: #{ce}")
@@ -589,4 +592,88 @@ test "Metrics compiler enforces allowlists, policy k-anonymity, SQL escaping, an
   assert res.rows.size == 1
   assert res.suppressed_groups == 2
   assert res.min_group_size_enforced == 12
+
+  # Test DuckDB Parquet view metric routing via danaflow-duckdb.py
+  m_duck = case parse_manifest_text(
+    """
+    [project]
+    name = "lake"
+
+    [env.local]
+    db = { Lake = "duckdb://.danaflow/lake.duckdb" }
+
+    [asset.mart_kpis]
+    sql = "sql/mart_kpis.sql"
+    dialect = "duckdb"
+    db = "Lake"
+    materialization = "parquet"
+
+    [metric.avg_score]
+    asset = "mart_kpis"
+    label = "Average Score"
+    measure = "avg"
+    column = "score"
+    dimensions = ["department", "term"]
+    privacy_tags = ["ferpa"]
+    min_group_size = 5
+    """,
+    Env.of({})
+  )
+    Ok(v): v
+    Error(_): stop "m_duck"
+  end
+  expected_duck_sql = "SELECT department, AVG(score) AS metric_value, COUNT(*) AS group_size FROM prod.mart_kpis GROUP BY department HAVING COUNT(*) >= 5 ORDER BY metric_value DESC LIMIT 100;"
+  expected_duck_sup = "SELECT COUNT(*) AS suppressed_groups FROM (SELECT 1 FROM prod.mart_kpis GROUP BY department HAVING COUNT(*) < 5) AS _df_sup;"
+  cmd_duck = Command.fake(
+    Command.replies([
+      (
+        Command.spec(
+          "python3",
+          [
+            "bin/danaflow-duckdb.py",
+            "query-json",
+            "--uri",
+            "duckdb://.danaflow/lake.duckdb",
+            "--sql",
+            expected_duck_sql
+          ]
+        ),
+        Command.ok_output("[{\"department\":\"CS\",\"metric_value\":92.5,\"group_size\":8}]")
+      ),
+      (
+        Command.spec(
+          "python3",
+          [
+            "bin/danaflow-duckdb.py",
+            "query-json",
+            "--uri",
+            "duckdb://.danaflow/lake.duckdb",
+            "--sql",
+            expected_duck_sup
+          ]
+        ),
+        Command.ok_output("[{\"suppressed_groups\":1}]")
+      )
+    ])
+  )
+  duck_res = case execute_metric_query(
+    files.read_only,
+    cmd_duck,
+    Network.fake(Http.replies([])),
+    Env.of({}),
+    m_duck,
+    MetricQueryRequest(
+      metric_key: "avg_score",
+      dimensions: ["department"],
+      filters: [],
+      limit: 100,
+      virtual_env: None
+    )
+  )
+    Ok(v): v
+    Error(_): stop "duck exec failed"
+  end
+  assert duck_res.dialect == "duckdb"
+  assert duck_res.relation == "prod.mart_kpis"
+  assert duck_res.suppressed_groups == 1
 end

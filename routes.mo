@@ -25,6 +25,8 @@ show_schedules_sensors,
 show_governance_audit,
 api_list_assets,
 api_asset_preview,
+api_export_parquet,
+api_inspect_parquet,
 api_column_lineage,
 api_plan,
 api_doctor,
@@ -1940,6 +1942,72 @@ fn api_asset_preview(
     fn(e) AppNotFound(reason: e) end
   )
   Ok(Api.json_response(200, j))
+end
+
+## `POST /api/assets/:key/export-parquet` — Exports an asset relation to ZSTD Parquet (local or S3/R2).
+fn api_export_parquet(
+  req: Api.Request,
+  files: Files,
+  cmd: Command,
+  net: Network,
+  clock: Clock,
+  env: Env,
+  key: Text
+) : Result(Api.Response, AppError)
+  _p = try require_auth_for_mutation(req, files.read_only, clock, env)
+  body = try parse_body(req)
+  out_opt = case body.text_at("output_path")
+    Some(s) if not s.trim.empty?: Some(s.trim)
+    Some(_) | None:
+      case body.text_at("to")
+        Some(s2) if not s2.trim.empty?: Some(s2.trim)
+        Some(_) | None: None
+      end
+  end
+  var part_by = []
+  for item in body.list_at("partition_by") or []
+    case item
+      Json.String(s) if not s.trim.empty?: part_by = part_by.append(s.trim)
+      Json.Null | Json.Boolean(_) | Json.Number(_) | Json.String(_) | Json.Array(_) | Json.Object(_):
+        Unit
+    end
+  end
+  comp_opt = body.text_at("compression")
+  venv_opt = body.text_at("virtual_env")
+  rep = try Runner.export_asset_parquet(
+    files.read_only,
+    cmd,
+    net,
+    env,
+    key,
+    out_opt,
+    part_by,
+    comp_opt,
+    venv_opt
+  ).map_error(fn(e) AppBadRequest(reason: e) end)
+  Ok(publish_ws(Api.json_response(200, rep), "parquet.exported"))
+end
+
+## `POST /api/parquet/inspect` — Zero-copy inspects local/glob/S3/R2 Parquet schema & sample rows (`ReadFiles`-only).
+fn api_inspect_parquet(
+  req: Api.Request,
+  rf: ReadFiles,
+  cmd: Command,
+  net: Network,
+  clock: Clock,
+  env: Env
+) : Result(Api.Response, AppError)
+  _p = try Guard.authorize_request(req, rf, clock, env).map_error(map_guard)
+  body = try parse_body(req)
+  path_raw = (body.text_at("path") or "").trim
+  if path_raw.empty?
+    return Error(AppBadRequest(reason: "path is required"))
+  end
+  lim = body.int_at("limit") or 10
+  rep = try Runner.inspect_parquet_path(rf, cmd, net, env, path_raw, lim).map_error(
+    fn(e) AppBadRequest(reason: e) end
+  )
+  Ok(Api.json_response(200, rep))
 end
 
 ## `GET /api/lineage/column`

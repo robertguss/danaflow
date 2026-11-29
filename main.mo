@@ -52,6 +52,8 @@ api
   scope "/api"
     get "/assets" Routes.api_list_assets
     get "/assets/:key/preview" Routes.api_asset_preview
+    post "/assets/:key/export-parquet" Routes.api_export_parquet
+    post "/parquet/inspect" Routes.api_inspect_parquet
     get "/lineage/column" Routes.api_column_lineage
     post "/plan" Routes.api_plan
     get "/doctor" Routes.api_doctor
@@ -965,6 +967,116 @@ fn main(
     return c
   end
 
+  if sub == "export"
+    e = eff_env(env, raw)
+    var asset_opt = case flag_val(raw, "--asset")
+      Some(s) if not s.trim.empty?: Some(s.trim)
+      Some(_) | None: None
+    end
+    var e_idx = 1
+    while e_idx < raw.size
+      tok = (raw.get(e_idx) or "").trim
+      if [
+        "--manifest",
+        "--env",
+        "--venv",
+        "--to",
+        "--output",
+        "--partition-by",
+        "--compression",
+        "--asset"
+      ].contains?(tok)
+        e_idx += 2
+      else if tok.starts_with?("-") or tok.ends_with?(".toml")
+        e_idx += 1
+      else
+        if asset_opt is None and not tok.empty?
+          asset_opt = Some(tok)
+        end
+        e_idx += 1
+      end
+    end
+    asset_k = case asset_opt
+      Some(v): v
+      None:
+        console.error(
+          "usage: danaflow export <ASSET> [MANIFEST] [--to PATH_OR_S3] [--partition-by c1,c2] [--compression zstd] [--venv NAME]"
+        )
+        return 2
+    end
+    out_opt = case flag_val(raw, "--to")
+      Some(v) if not v.trim.empty?: Some(v.trim)
+      Some(_) | None:
+        case flag_val(raw, "--output")
+          Some(v2) if not v2.trim.empty?: Some(v2.trim)
+          Some(_) | None: None
+        end
+    end
+    part_by = flag_vals(raw, "--partition-by")
+    comp_opt = flag_val(raw, "--compression")
+    venv_opt = flag_val(raw, "--venv")
+    c = case Runner.export_asset_parquet(
+      files.read_only,
+      cmd,
+      net,
+      e,
+      asset_k,
+      out_opt,
+      part_by,
+      comp_opt,
+      venv_opt
+    )
+      Error(ee):
+        console.error("export failed: #{ee}")
+        1
+      Ok(rep):
+        console.print(rep.pretty)
+        0
+    end
+    return c
+  end
+
+  if sub == "parquet"
+    e = eff_env(env, raw)
+    var path_opt = case flag_val(raw, "--path")
+      Some(s) if not s.trim.empty?: Some(s.trim)
+      Some(_) | None: None
+    end
+    var p_idx = 1
+    while p_idx < raw.size
+      tok = (raw.get(p_idx) or "").trim
+      if ["--manifest", "--env", "--limit", "--path"].contains?(tok)
+        p_idx += 2
+      else if tok.starts_with?("-") or tok.ends_with?(".toml")
+        p_idx += 1
+      else
+        if path_opt is None and not tok.empty?
+          path_opt = Some(tok)
+        end
+        p_idx += 1
+      end
+    end
+    pq_path = case path_opt
+      Some(v): v
+      None:
+        console.error("usage: danaflow parquet <PATH_OR_GLOB_OR_S3> [--limit N]")
+        return 2
+    end
+    lim = case flag_val(raw, "--limit")
+      Some(ls): ls.trim.to_int or 10
+      None: 10
+    end
+    c = case Runner.inspect_parquet_path(files.read_only, cmd, net, e, pq_path, lim)
+      Error(pe):
+        console.error("parquet inspect failed: #{pe}")
+        1
+      Ok(rep):
+        console.print(rep.pretty)
+        0
+    end
+    return c
+  end
+
   if sub == "ci-diff"
     e = eff_env(env, raw)
     pr_opt = case flag_val(raw, "--github-pr")
@@ -1252,12 +1364,12 @@ test "DanaFlow contracts, Inertia pages, background wave worker, Stage World pro
   assert dash_list.status == 200
   assert (must_json_ok(dash_list).list_at("dashboards") or []).size == 1
 
-  # 5. MCP Protocol (31 tools + 7 resources + doctor, metrics, contracts & copilot tool calls)
+  # 5. MCP Protocol (33 tools + 7 resources + doctor, metrics, contracts, copilot & lakehouse tool calls)
   init_res = app.send(Api.post("/mcp").with_json(mcp_rpc(1, "initialize", Json.Object({}))))
   assert init_res.status == 200
   tools_res = app.send(Api.post("/mcp").with_json(mcp_rpc(2, "tools/list", Json.Object({}))))
   assert tools_res.status == 200
-  assert (must_json_ok(tools_res).list_at("result.tools") or []).size == 31
+  assert (must_json_ok(tools_res).list_at("result.tools") or []).size == 33
 
   res_res = app.send(Api.post("/mcp").with_json(mcp_rpc(3, "resources/list", Json.Object({}))))
   assert (must_json_ok(res_res).list_at("result.resources") or []).size == 7
@@ -1590,4 +1702,134 @@ test "DanaFlow contracts, Inertia pages, background wave worker, Stage World pro
     c_tr
   ) == 0
   assert (c_tr.printed.first or "").contains?("stg_orders")
+
+  # 11. DuckDB & Parquet Export / Zero-Copy Inspect (HTTP, MCP, CLI)
+  toml_duck = """
+    [project]
+    name = "lakehouse-test"
+
+    [env.local]
+    db = { Lake = "duckdb://.danaflow/lake.duckdb" }
+    virtual_env = "prod"
+    auth = "off"
+
+    [asset.mart_scores]
+    sql = "sql/mart_scores.sql"
+    dialect = "duckdb"
+    db = "Lake"
+    materialization = "parquet"
+    """
+  f_duck = Files.in_memory({
+    "danaflow.toml": toml_duck,
+    "sql/mart_scores.sql": "SELECT '2026SP' AS term, 92.5 AS score;",
+    ".danaflow/public/manifest.json": manifest_json
+  })
+  exp_reply = "{\"ok\":true,\"target\":\"prod.mart_scores\",\"output\":\".danaflow/exports/mart_scores.parquet\",\"dialect\":\"duckdb\",\"row_count\":25,\"size_bytes\":1024,\"compression\":\"zstd\",\"partition_by\":[]}"
+  insp_reply = "{\"ok\":true,\"path\":\".danaflow/exports/mart_scores.parquet\",\"resolved_path\":\".danaflow/exports/mart_scores.parquet\",\"remote\":false,\"row_count\":25,\"row_groups\":1,\"file_count\":1,\"size_bytes\":1024,\"columns\":[{\"name\":\"term\",\"type\":\"VARCHAR\"},{\"name\":\"score\",\"type\":\"DOUBLE\"}],\"sample_rows\":[{\"term\":\"2026SP\",\"score\":92.5}]}"
+  cmd_duck = Command.fake(
+    Command.replies([
+      (
+        Command.spec(
+          "python3",
+          [
+            "bin/danaflow-duckdb.py",
+            "export",
+            "--uri",
+            "duckdb://.danaflow/lake.duckdb",
+            "--target",
+            "prod.mart_scores",
+            "--output",
+            ".danaflow/exports/mart_scores.parquet",
+            "--compression",
+            "zstd"
+          ]
+        ),
+        Command.ok_output(exp_reply)
+      ),
+      (
+        Command.spec(
+          "python3",
+          [
+            "bin/danaflow-duckdb.py",
+            "inspect-parquet",
+            "--path",
+            ".danaflow/exports/mart_scores.parquet",
+            "--limit",
+            "10"
+          ]
+        ),
+        Command.ok_output(insp_reply)
+      )
+    ])
+  )
+  app_duck = ApiTest.start(Main, f_duck, cmd_duck, clk0, Env.of({}), rng0)
+
+  exp_api = app_duck.send(
+    Api.post("/api/assets/mart_scores/export-parquet").with_json(
+      Json.Object({"compression": Json.String("zstd")})
+    )
+  )
+  assert exp_api.status == 200
+  assert must_json_ok(exp_api).int_at("row_count") == Some(25)
+  assert must_json_ok(exp_api).text_at("dialect") == Some("duckdb")
+
+  insp_api = app_duck.send(
+    Api.post("/api/parquet/inspect").with_json(
+      Json.Object({"path": Json.String(".danaflow/exports/mart_scores.parquet")})
+    )
+  )
+  assert insp_api.status == 200
+  assert must_json_ok(insp_api).int_at("row_count") == Some(25)
+
+  mcp_exp = app_duck.send(
+    Api.post("/mcp").with_json(
+      mcp_call(81, "danaflow_export_parquet", Json.Object({"asset_key": Json.String("mart_scores")}))
+    )
+  )
+  assert mcp_exp.status == 200
+  assert must_json_ok(mcp_exp).int_at("result.structuredContent.row_count") == Some(25)
+
+  mcp_insp = app_duck.send(
+    Api.post("/mcp").with_json(
+      mcp_call(
+        82,
+        "danaflow_inspect_parquet",
+        Json.Object({"path": Json.String(".danaflow/exports/mart_scores.parquet")})
+      )
+    )
+  )
+  assert mcp_insp.status == 200
+  assert must_json_ok(mcp_insp).int_at("result.structuredContent.row_count") == Some(25)
+
+  # Traversal path rejection
+  bad_insp = app_duck.send(
+    Api.post("/api/parquet/inspect").with_json(Json.Object({"path": Json.String("../etc/passwd")}))
+  )
+  assert bad_insp.status == 400
+
+  c_exp = Console.fake()
+  assert main(
+    Args.of(["export", "mart_scores", "--to", ".danaflow/exports/mart_scores.parquet"]),
+    f_duck,
+    cmd_duck,
+    net_empty,
+    clk0,
+    rng0,
+    Env.of({}),
+    c_exp
+  ) == 0
+  assert (c_exp.printed.first or "").contains?("mart_scores.parquet")
+
+  c_pq = Console.fake()
+  assert main(
+    Args.of(["parquet", ".danaflow/exports/mart_scores.parquet"]),
+    f_duck,
+    cmd_duck,
+    net_empty,
+    clk0,
+    rng0,
+    Env.of({}),
+    c_pq
+  ) == 0
+  assert (c_pq.printed.first or "").contains?("\"row_count\": 25")
 end

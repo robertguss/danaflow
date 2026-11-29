@@ -378,7 +378,12 @@ fn introspect_asset(
         Error(e): (false, ["dana check failed to run: #{e}"])
       end
 
-      var exp_args = ["explain", "--dialect", dialect]
+      eff_exp_dialect = if dialect.trim.ascii_lowercase == "duckdb"
+        "postgres"
+      else
+        dialect
+      end
+      var exp_args = ["explain", "--dialect", eff_exp_dialect]
       case m.project.policy
         Some(pol): exp_args = exp_args.concat(["--policy", pol])
         None: Unit

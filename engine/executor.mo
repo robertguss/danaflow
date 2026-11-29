@@ -4,6 +4,7 @@ module Engine.Executor
 expose StepExecSummary(..),
 ParsedObservations(..),
 pg_helper_path,
+duckdb_helper_path,
 parse_meta_observations,
 execute_step,
 doctor_report,
@@ -59,18 +60,13 @@ fn pg_helper_path(env: Env) : Text
   end
 end
 
-fn sqlite_file_from_uri(uri: Text) : Option(Text)
-  clean = uri.trim
-  if clean.starts_with?("sqlite:///")
-    clean.drop_prefix("sqlite:///")
-  else if clean.starts_with?("sqlite://")
-    clean.drop_prefix("sqlite://")
-  else if clean.starts_with?("sqlite:")
-    clean.drop_prefix("sqlite:")
-  else if clean.ends_with?(".sqlite") or clean.ends_with?(".db") or clean.ends_with?(".sqlite3")
-    Some(clean)
+## Resolves path to `bin/danaflow-duckdb.py` using `DANAFLOW_ROOT` when present.
+fn duckdb_helper_path(env: Env) : Text
+  root = (env.get("DANAFLOW_ROOT") or ".").trim
+  if root.empty? or root == "."
+    "bin/danaflow-duckdb.py"
   else
-    None
+    "#{root}/bin/danaflow-duckdb.py"
   end
 end
 
@@ -293,68 +289,72 @@ fn inspect_relation_stats(
   _dialect: Text,
   target: Text
 ) : (Option(Int), List(Text))
-  case sqlite_file_from_uri(uri)
-    Some(sq_path):
-      cols_res = run_wrapped_command(
-        cmd,
-        net,
-        env,
-        wrapper,
-        "sqlite3",
-        [sq_path, "PRAGMA table_info(#{target});"],
-        15
-      )
-      cols = case cols_res
-        Ok(co) if co.status == 0: parse_sqlite_pragma_cols(co.stdout)
-        Ok(_) | Error(_): []
-      end
-      return (None, []) if cols.empty?
-      cnt_res = run_wrapped_command(
-        cmd,
-        net,
-        env,
-        wrapper,
-        "sqlite3",
-        [sq_path, "SELECT COUNT(*) FROM #{target};"],
-        15
-      )
-      rc = case cnt_res
-        Ok(cr) if cr.status == 0: parse_last_int_line(cr.stdout)
-        Ok(_) | Error(_): None
-      end
-      (rc, cols)
-    None:
-      res = run_wrapped_command(
-        cmd,
-        net,
-        env,
-        wrapper,
-        "python3",
-        [pg_helper_path(env), "inspect", "--uri", uri, "--target", target],
-        20
-      )
-      case res
-        Ok(out) if out.status == 0:
-          case Json.parse(out.stdout.trim)
-            Ok(j):
-              if j.bool_at("exists") == Some(true)
-                rc = j.int_at("row_count")
-                var cols = []
-                for item in j.list_at("columns") or []
-                  case item
-                    Json.String(s): cols = cols.append(s)
-                    Json.Null | Json.Boolean(_) | Json.Number(_) | Json.Array(_) | Json.Object(_):
-                      Unit
-                  end
+  dial = Venv.dialect_from_uri(uri)
+  if dial == "sqlite"
+    case Venv.sqlite_path_from_uri(uri)
+      Some(sq_path):
+        cols_res = run_wrapped_command(
+          cmd,
+          net,
+          env,
+          wrapper,
+          "sqlite3",
+          [sq_path, "PRAGMA table_info(#{target});"],
+          15
+        )
+        cols = case cols_res
+          Ok(co) if co.status == 0: parse_sqlite_pragma_cols(co.stdout)
+          Ok(_) | Error(_): []
+        end
+        return (None, []) if cols.empty?
+        cnt_res = run_wrapped_command(
+          cmd,
+          net,
+          env,
+          wrapper,
+          "sqlite3",
+          [sq_path, "SELECT COUNT(*) FROM #{target};"],
+          15
+        )
+        rc = case cnt_res
+          Ok(cr) if cr.status == 0: parse_last_int_line(cr.stdout)
+          Ok(_) | Error(_): None
+        end
+        (rc, cols)
+      None: (None, [])
+    end
+  else
+    helper = if dial == "duckdb": duckdb_helper_path(env) else: pg_helper_path(env)
+    res = run_wrapped_command(
+      cmd,
+      net,
+      env,
+      wrapper,
+      "python3",
+      [helper, "inspect", "--uri", uri, "--target", target],
+      20
+    )
+    case res
+      Ok(out) if out.status == 0:
+        case Json.parse(out.stdout.trim)
+          Ok(j):
+            if j.bool_at("exists") == Some(true)
+              rc = j.int_at("row_count")
+              var cols = []
+              for item in j.list_at("columns") or []
+                case item
+                  Json.String(s): cols = cols.append(s)
+                  Json.Null | Json.Boolean(_) | Json.Number(_) | Json.Array(_) | Json.Object(_): Unit
                 end
-                (rc, cols)
-              else
-                (None, [])
               end
-            Error(_): (None, [])
-          end
-        Ok(_) | Error(_): (None, [])
-      end
+              (rc, cols)
+            else
+              (None, [])
+            end
+          Error(_): (None, [])
+        end
+      Ok(_) | Error(_): (None, [])
+    end
   end
 end
 
@@ -487,11 +487,13 @@ fn execute_step(
   var diff_opt = None
   var parsed_rows = None
 
-  meta_file = ".danaflow/runs/#{run_rec.id}_#{asset.key}.meta.json"
+  var export_arts = []
+  var meta_file = ".danaflow/runs/#{run_rec.id}_#{asset.key}.meta.json"
   _mk = files.make_folder(".danaflow/runs")
 
   while attempt < max_attempts and not exec_ok
     attempt += 1
+    export_arts = []
     case asset.kind
       DanaAsset(file: file_path, allow_export: allow_tags, dialect: _):
         var args = [if is_stage?: "dry-run" else: "run", "--json"]
@@ -539,32 +541,66 @@ fn execute_step(
         if not sql_src.empty?
           tbl_name = asset.target_table or asset.key
           fp8 = Text.from_chars(step_rec.fingerprint.chars.take(8))
-          (phys, stmts) = Venv.build_materialization_sql(
-            tbl_name,
-            fp8,
-            target_env_for_sql,
-            dialect,
-            asset.materialization,
-            sql_src,
-            clock.now.to_text
-          )
-          phys_tbl = Some(phys)
-          binding_opt = Some(
-            Venv.EnvBinding(
-              asset_key: asset.key,
-              target_table: tbl_name,
-              physical_table: phys,
-              fingerprint: step_rec.fingerprint,
-              materialization: Config.materialization_tag(asset.materialization)
-            )
-          )
           (_dname, uri) = first_db_uri(dbs, Some(db_name))
-          sql_res = case sqlite_file_from_uri(uri)
-            Some(sq_path):
-              batch = Venv.build_sqlite_runner_sql(stmts, phys)
+          uri_dial = Venv.dialect_from_uri(uri)
+          eff_dial = if Venv.is_duckdb_uri?(uri)
+            "duckdb"
+          else if uri_dial == "postgres"
+            "postgres"
+          else if Venv.sqlite_path_from_uri(uri) is Some(_)
+            "sqlite"
+          else
+            dialect.trim.ascii_lowercase
+          end
+
+          is_pq_mat = asset.materialization is Config.Parquet(
+            path: _,
+            partition_by: _,
+            compression: _
+          )
+          if is_pq_mat and eff_dial != "duckdb"
+            exit_code = 2
+            exec_ok = false
+            out_stderr = "asset '#{asset.key}' uses materialization='parquet' which requires a duckdb:// db binding (got '#{eff_dial}')"
+          else
+            (phys, stmts) = Venv.build_materialization_sql(
+              tbl_name,
+              fp8,
+              target_env_for_sql,
+              eff_dial,
+              asset.materialization,
+              sql_src,
+              clock.now.to_text
+            )
+            target_view = Venv.env_view_name(target_env_for_sql, tbl_name, eff_dial)
+            count_target = if is_pq_mat: target_view else: phys
+            phys_tbl = Some(phys)
+            binding_opt = Some(
+              Venv.EnvBinding(
+                asset_key: asset.key,
+                target_table: tbl_name,
+                physical_table: phys,
+                fingerprint: step_rec.fingerprint,
+                materialization: Config.materialization_tag(asset.materialization)
+              )
+            )
+            sql_res = if eff_dial == "sqlite"
+              sq_path = Venv.sqlite_path_from_uri(uri) or ".danaflow/warehouse.sqlite"
+              batch = Venv.build_sqlite_runner_sql(stmts, count_target)
               run_wrapped_command(cmd, net, env, wrapper, "sqlite3", [sq_path, batch], asset.timeout_sec)
-            None:
-              pg_batch = Venv.build_pg_runner_sql(stmts, phys)
+            else if eff_dial == "duckdb"
+              duck_batch = Venv.build_duckdb_runner_sql(stmts, count_target, target_env_for_sql)
+              run_wrapped_command(
+                cmd,
+                net,
+                env,
+                wrapper,
+                "python3",
+                [duckdb_helper_path(env), "exec", "--uri", uri, "--sql", duck_batch],
+                asset.timeout_sec
+              )
+            else
+              pg_batch = Venv.build_pg_runner_sql(stmts, count_target)
               run_wrapped_command(
                 cmd,
                 net,
@@ -574,52 +610,90 @@ fn execute_step(
                 [pg_helper_path(env), "exec", "--uri", uri, "--sql", pg_batch],
                 asset.timeout_sec
               )
-          end
-          case sql_res
-            Ok(out):
-              exit_code = out.status
-              exec_ok = out.status == 0
-              out_stdout = out.stdout
-              out_stderr = out.stderr
-              parsed_rows = parse_last_int_line(out.stdout)
-              if is_stage? and exec_ok
-                prod_view = Venv.env_view_name(profile.virtual_env, tbl_name, dialect)
-                (live_before_rc, before_cols) = inspect_relation_stats(
-                  cmd,
-                  net,
-                  env,
-                  wrapper,
-                  uri,
-                  dialect,
-                  prod_view
-                )
-                (live_after_rc, after_cols) = inspect_relation_stats(
-                  cmd,
-                  net,
-                  env,
-                  wrapper,
-                  uri,
-                  dialect,
-                  phys
-                )
-                hist = (try ControlPlane.list_observations(files.read_only, db_path, asset.key, 5)).first
-                before_rc = case live_before_rc
-                  Some(_): live_before_rc
-                  None:
-                    case hist
-                      Some(ho): ho.row_count
-                      None: None
-                    end
+            end
+            case sql_res
+              Ok(out):
+                exit_code = out.status
+                exec_ok = out.status == 0
+                out_stdout = out.stdout
+                out_stderr = out.stderr
+                parsed_rows = parse_last_int_line(out.stdout)
+                if exec_ok and not is_stage?
+                  case asset.export_parquet
+                    Some(exp_path):
+                      exp_res = run_wrapped_command(
+                        cmd,
+                        net,
+                        env,
+                        wrapper,
+                        "python3",
+                        [
+                          duckdb_helper_path(env),
+                          "export",
+                          "--uri",
+                          uri,
+                          "--target",
+                          target_view,
+                          "--output",
+                          exp_path
+                        ],
+                        asset.timeout_sec
+                      )
+                      case exp_res
+                        Ok(eo) if eo.status == 0:
+                          export_arts = export_arts.append(exp_path)
+                        Ok(eo):
+                          exec_ok = false
+                          exit_code = if eo.status == 0: 1 else: eo.status
+                          err_t = if eo.stderr.trim.empty?: eo.stdout.trim else: eo.stderr.trim
+                          out_stderr = "#{out_stderr}\nexport_parquet failed: #{err_t}".trim
+                        Error(ee):
+                          exec_ok = false
+                          exit_code = 2
+                          out_stderr = "#{out_stderr}\nexport_parquet failed: #{ee}".trim
+                      end
+                    None: Unit
+                  end
                 end
-                after_rc = parsed_rows or (live_after_rc or 0)
-                diff_opt = Some(
-                  Diff.build_table_diff_summary(asset.key, before_rc, after_rc, before_cols, after_cols)
-                )
-              end
-            Error(ce):
-              exit_code = 2
-              exec_ok = false
-              out_stderr = "SQL execution failed: #{ce}"
+                if is_stage? and exec_ok
+                  prod_view = Venv.env_view_name(profile.virtual_env, tbl_name, eff_dial)
+                  (live_before_rc, before_cols) = inspect_relation_stats(
+                    cmd,
+                    net,
+                    env,
+                    wrapper,
+                    uri,
+                    eff_dial,
+                    prod_view
+                  )
+                  (live_after_rc, after_cols) = inspect_relation_stats(
+                    cmd,
+                    net,
+                    env,
+                    wrapper,
+                    uri,
+                    eff_dial,
+                    count_target
+                  )
+                  hist = (try ControlPlane.list_observations(files.read_only, db_path, asset.key, 5)).first
+                  before_rc = case live_before_rc
+                    Some(_): live_before_rc
+                    None:
+                      case hist
+                        Some(ho): ho.row_count
+                        None: None
+                      end
+                  end
+                  after_rc = parsed_rows or (live_after_rc or 0)
+                  diff_opt = Some(
+                    Diff.build_table_diff_summary(asset.key, before_rc, after_rc, before_cols, after_cols)
+                  )
+                end
+              Error(ce):
+                exit_code = 2
+                exec_ok = false
+                out_stderr = "SQL execution failed: #{ce}"
+            end
           end
         end
 
@@ -761,7 +835,7 @@ fn execute_step(
     secrets
   )
 
-  all_arts = asset.artifacts.concat(obs_parsed.artifacts).unique
+  all_arts = asset.artifacts.concat(obs_parsed.artifacts).concat(export_arts).unique
   (next_run, next_step) = try ControlPlane.complete_step_run(
     files,
     db_path,
@@ -833,8 +907,28 @@ fn execute_step(
   )
 end
 
+fn uses_duckdb?(m: Manifest) : Bool
+  env_uses = m.envs.values.any?(
+    fn(ep) ep.db_bindings.values.any?(fn(u) Venv.is_duckdb_uri?(u) end) end
+  )
+  asset_uses = m.assets.any?(fn(a)
+    case a.kind
+      SqlAsset(file: _, dialect: d, db: _): d.trim.ascii_lowercase == "duckdb"
+      DanaAsset(file: _, allow_export: _, dialect: d): d.trim.ascii_lowercase == "duckdb"
+      SourceAsset(source_key: _, connector: c): c.trim.ascii_lowercase == "parquet"
+      KeelAsset(tool: _, args: _) | CommandAsset(cmd: _): false
+    end or (
+      a.materialization is Config.Parquet(path: _, partition_by: _, compression: _)
+    )
+  end)
+  src_uses = m.sources.any?(fn(s)
+    s.connector == "parquet" or s.format == "parquet" or Venv.is_duckdb_uri?(s.source_uri or "")
+  end)
+  env_uses or asset_uses or src_uses
+end
+
 ## Runs static pre-flight diagnostics (`danaflow doctor`): TOML validation, DAG cycles,
-## `dana check --policy`, `sqlkeel check`, and required binary health.
+## `dana check --policy`, `sqlkeel check`, and DuckDB runtime health when configured.
 fn doctor_report(rf: ReadFiles, cmd: Command, net: Network, env: Env, m: Manifest) : Json
   dag_res = Dag.plan_execution(rf, m, {}, [], None, false)
   (dag_ok, dag_errs, topo) = case dag_res
@@ -864,13 +958,37 @@ fn doctor_report(rf: ReadFiles, cmd: Command, net: Network, env: Env, m: Manifes
       None: Unit
     end
   end
-  Json.Object({
+  duck_info_opt = if uses_duckdb?(m)
+    case run_wrapped_command(cmd, net, env, [], "python3", [duckdb_helper_path(env), "health"], 20)
+      Ok(ho) if ho.status == 0:
+        case Json.parse(ho.stdout.trim)
+          Ok(hj): Some(hj)
+          Error(_):
+            Some(Json.Object({"ok": Json.Boolean(true), "engine": Json.String("duckdb")}))
+        end
+      Ok(ho):
+        msg = if ho.stderr.trim.empty?: ho.stdout.trim else: ho.stderr.trim
+        issues = issues.append("duckdb: #{msg}")
+        Some(Json.Object({"ok": Json.Boolean(false), "error": Json.String(msg)}))
+      Error(he):
+        issues = issues.append("duckdb: #{he}")
+        Some(Json.Object({"ok": Json.Boolean(false), "error": Json.String("#{he}")}))
+    end
+  else
+    None
+  end
+  var obj = {
     "ok": Json.Boolean(dag_ok and issues.empty?),
     "project": Json.String(m.project.name),
     "asset_count": Json.int(m.assets.size),
     "issues": issues.to_json,
     "assets": Json.Array(asset_health)
-  })
+  }
+  case duck_info_opt
+    Some(di): obj = obj.set("duckdb", di)
+    None: Unit
+  end
+  Json.Object(obj)
 end
 
 ## Synthesizes the doctor report JSON from cached MoDB `AssetRecord`s + live `Dag.plan_execution`

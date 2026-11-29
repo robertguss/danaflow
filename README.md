@@ -9,7 +9,7 @@
 - **Native Keel Telemetry & Drift Gates:** Captures structured PSI scores (`drift_psi_txt`) and blocking/advisory verdicts directly from `driftkeel`, `auditkeel`, and `evalkeel` JSON outputs alongside 14-run rolling-median anomaly detection.
 - **Column-Level & `[pii]`/`[ferpa]` Privacy Lineage + DanaBook Loop:** Combines `dana explain` sensitivity provenance with `sqlkeel lineage` column blast-radius graphs and 1-click **Open in DanaBook** (`DANAFLOW` -> `DANABOOK_URL/explorer?...`) deep-links.
 - **Zero-Ops Single Control Plane → Laptop to Render:** Runs locally via `bin/danaflow dev` (zero login friction, `fnox exec --` secrets) and deploys cleanly to Render with Persistent Disk, `Arvo.Auth`, crash-safe recovery, webhook/Slack alerts, and SHA-256 hash-chained `_modb_audit` Run Proof Receipts.
-- **AI-Native Operations (`POST /mcp` + `bin/danaflow mcp`):** 31 MCP tools & 7 resources for incident triage, safe speculative dry-runs, governed BI queries, ingestion drift quarantine, data contract/SLA verification, NL-to-metric copilot, PR impact diffs, and approval proposals.
+- **AI-Native Operations (`POST /mcp` + `bin/danaflow mcp`):** 33 MCP tools & 7 resources for incident triage, safe speculative dry-runs, governed BI queries, ingestion drift quarantine, data contract/SLA verification, NL-to-metric copilot, DuckDB/Parquet export & inspection, PR impact diffs, and approval proposals.
 
 ## Quickstart
 
@@ -147,3 +147,36 @@ Ask analytics questions in plain English or diagnose multi-signal pipeline incid
 - **Zero Raw PII Exposure:** Every NL question compiles strictly through declared `[metric.*]` allowlists and mandatory `HAVING COUNT(*) >= k` FERPA k-anonymity suppression — raw rows never leave the database. Works 100% deterministically out of the box with zero API keys, and optionally uses an OpenAI-compatible planner via `DANAFLOW_LLM_URL` + `DANAFLOW_LLM_API_KEY` (automatically secret-scrubbed and allowlist-validated).
 - **Autonomous Multi-Signal Triage:** Correlates failed step logs, blocking check verdicts, Keel PSI drift telemetry, breached `[contract.*]` rules, quarantined `[source.*]` rows, and downstream Blast Radius into ranked non-destructive remediations (`rollback_env`, `resume_run`, `stage_replay`, `inspect_quarantine`, `verify_contracts`).
 - **Interactive Copilot UI (`GET /copilot`) + API + MCP:** Ask questions with compiled SQL transparency and 1-click *Pin to Metrics Dashboard*, run Auto-Triage, and persist session history in MoDB (`POST /api/copilot/ask`, `POST /api/copilot/triage`, `GET /api/copilot/history`, `POST /api/copilot/clear`). Adds MCP tools `danaflow_ask_metrics`, `danaflow_triage_incident`, and `danaflow_recommend_remediation` (31 tools, 7 resources total).
+
+## DuckDB & Parquet / Object-Store Lakehouse Engine (`danaflow export` + `danaflow parquet`)
+
+Run columnar SQL analytics, Hive-partitioned ZSTD Parquet materializations, and zero-copy S3 / Cloudflare R2 / MinIO lakehouse pipelines alongside SQLite and PostgreSQL using [bin/danaflow-duckdb.py](bin/danaflow-duckdb.py) (auto-bootstrapped via `uv --with duckdb` when `duckdb` is not preinstalled):
+
+```toml
+[env.local]
+db = { Lake = "duckdb://.danaflow/lakehouse.duckdb" }
+
+[source.ext_events]
+kind = "parquet"
+path = "s3://$LAKE_BUCKET/events/*.parquet"
+write_mode = "view"
+db = "Lake"
+
+[asset.mart_department_scores]
+sql = "sql/mart_department_scores.sql"
+dialect = "duckdb"
+db = "Lake"
+materialization = "parquet"
+parquet_path = ".danaflow/lake/mart_department_scores"
+parquet_partition_by = ["term"]
+parquet_compression = "zstd"
+```
+
+- **Virtual Envs & Zero-Copy Parquet Views:** `table`, `incremental_time`, `incremental_key`, `scd2`, and `parquet` materializations execute atomically in DuckDB (`df_phys.*` + `prod.*` / `pr_*` schemas with automatic `search_path` fallback). Non-`prod` Stage/PR runs automatically isolate `parquet_path` outputs (e.g., `...__pr_7`) so `danaflow ci-diff` never overwrites production Parquet files.
+- **Ingestion, Contracts, Metrics & Copilot over Parquet:** `[source.*]` connectors (`file`, `rest`, `sql`, `parquet`) write cleanly into DuckDB (`replace | append | merge | view`) with schema drift quarantine, while `[metric.*]`, `[contract.*]`, `danaflow ask`, and `danaflow triage` query live DuckDB tables and Parquet views directly.
+- **SQLite / DuckDB Export & Zero-Copy Inspect CLI + API + MCP:**
+  - `./bin/danaflow materialize examples/duckdb-lakehouse/danaflow.toml` — materialize full CSV → quarantine → DuckDB → Hive-partitioned ZSTD Parquet pipeline.
+  - `./bin/danaflow export <ASSET> [MANIFEST] [--to PATH_OR_S3] [--partition-by c1,c2] [--compression zstd]` — export SQLite or DuckDB relations to ZSTD Parquet (or configure `export_parquet = "..."` on any SQL asset).
+  - `./bin/danaflow parquet <PATH_OR_GLOB_OR_S3> [--limit N]` — inspect schema, row counts, row groups, byte size, and sample rows with zero data copying (`GET /assets/:key` **Export Parquet** button, `POST /api/assets/:key/export-parquet`, `POST /api/parquet/inspect`).
+  - **S3 / R2 / MinIO Env Vars:** `DANAFLOW_S3_ACCESS_KEY_ID` / `AWS_ACCESS_KEY_ID` / `R2_ACCESS_KEY_ID`, `DANAFLOW_S3_SECRET_ACCESS_KEY` / `AWS_SECRET_ACCESS_KEY` / `R2_SECRET_ACCESS_KEY`, `DANAFLOW_S3_REGION`, and `DANAFLOW_S3_ENDPOINT` / `R2_ENDPOINT` / `R2_ACCOUNT_ID` (all auto-redacted by `Engine.Scrub`).
+  - **MCP 2025-03-26 (33 tools, 7 resources):** Adds `danaflow_export_parquet` and `danaflow_inspect_parquet`.

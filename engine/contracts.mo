@@ -139,7 +139,23 @@ fn sql_type_compatible?(expected: Text, actual_raw: Text) : Bool
   act = actual_raw.trim.ascii_lowercase
   return true if act.empty?
   if exp == "int"
-    ["int", "integer", "bigint", "smallint", "tinyint", "int2", "int4", "int8"].contains?(act)
+    [
+      "int",
+      "integer",
+      "bigint",
+      "smallint",
+      "tinyint",
+      "hugeint",
+      "ubigint",
+      "uinteger",
+      "usmallint",
+      "utinyint",
+      "int1",
+      "int2",
+      "int4",
+      "int8",
+      "int128"
+    ].contains?(act)
   else if exp == "float"
     [
       "real",
@@ -150,26 +166,36 @@ fn sql_type_compatible?(expected: Text, actual_raw: Text) : Bool
       "double precision",
       "numeric",
       "decimal",
+      "hugeint",
+      "bigint",
       "int",
       "integer",
-      "bigint",
       "smallint"
-    ].contains?(act)
+    ].contains?(act) or act.starts_with?("decimal") or act.starts_with?("numeric")
   else if exp == "bool"
     ["bool", "boolean", "int", "integer", "tinyint", "bit"].contains?(act)
   else if exp == "text"
     [
       "text",
       "varchar",
+      "string",
       "character varying",
       "char",
       "character",
       "clob",
       "citext",
-      "name"
-    ].contains?(act) or act.starts_with?("varchar") or act.starts_with?("char")
+      "name",
+      "uuid",
+      "date",
+      "timestamp",
+      "timestamptz",
+      "timestamp with time zone"
+    ].contains?(act) or
+      act.starts_with?("varchar") or
+      act.starts_with?("char") or
+      act.starts_with?("timestamp")
   else if exp == "json"
-    ["json", "jsonb", "text"].contains?(act)
+    ["json", "jsonb", "text", "varchar", "string"].contains?(act)
   else
     true
   end
@@ -451,6 +477,28 @@ fn inspect_relation_columns(
   dialect: Text,
   relation: Text
 ) : Result(Map(Text, Text), Text)
+  if dialect == "duckdb"
+    sql_q = "SELECT column_name AS name, column_type AS type FROM (DESCRIBE #{relation});"
+    rows = case Metrics.run_sql_json_rows(cmd, net, env, wrapper, uri, sql_q)
+      Ok(rs): rs
+      Error(msg):
+        low = msg.ascii_lowercase
+        if low.contains?("does not exist") or low.contains?("catalog error")
+          return Ok({})
+        end
+        return Error(msg)
+    end
+    var cols = {}
+    for r in rows
+      cname = (r.text_at("name") or "").trim
+      cty = (r.text_at("type") or "").trim
+      if not cname.empty?
+        cols = cols.set(cname, cty)
+      end
+    end
+    return Ok(cols)
+  end
+
   sql_q = if dialect == "postgres"
     (sch, tbl) = split_pg_relation(relation)
     "SELECT column_name AS name, data_type AS type FROM information_schema.columns WHERE table_schema = #{sql_quote_lit(sch)} AND table_name = #{sql_quote_lit(tbl)} ORDER BY ordinal_position;"
@@ -628,7 +676,7 @@ fn evaluate_one_contract(
             )
           Some(act_ty):
             var ty_ok = sql_type_compatible?(exp_ty, act_ty)
-            if not ty_ok and dialect != "postgres" and ["blob", "num"].contains?(act_ty.trim.ascii_lowercase)
+            if not ty_ok and dialect == "sqlite" and ["blob", "num"].contains?(act_ty.trim.ascii_lowercase)
               q_ty = "SELECT DISTINCT typeof(#{col}) AS t FROM #{relation} WHERE #{col} IS NOT NULL LIMIT 5;"
               case Metrics.run_sql_json_rows(cmd, net, env, wrapper, uri, q_ty)
                 Ok(trows) if not trows.empty?:
@@ -844,13 +892,13 @@ fn evaluate_one_contract(
             )
           )
         else
-          cast_expr = if dialect == "postgres"
+          cast_expr = if dialect == "postgres" or dialect == "duckdb"
             "CAST(#{col} AS DOUBLE PRECISION)"
           else
             "CAST(#{col} AS REAL)"
           end
           var conds = []
-          if dialect != "postgres"
+          if dialect == "sqlite"
             conds = conds.append("typeof(#{col}) NOT IN ('integer', 'real')")
           end
           case rng.min_val
@@ -1312,4 +1360,10 @@ test "Contracts compute blast radius, export ODCS v3 YAML, and detect freshness 
     Error(_): stop "sla sweep 2"
   end
   assert stale_res2.empty?
+
+  # DuckDB DECIMAL/HUGEINT type compatibility check
+  assert sql_type_compatible?("int", "HUGEINT")
+  assert sql_type_compatible?("float", "DECIMAL(10,2)")
+  assert sql_type_compatible?("text", "VARCHAR")
+  assert sql_type_compatible?("text", "TIMESTAMPTZ")
 end

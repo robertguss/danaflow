@@ -77,6 +77,7 @@ enum MaterializationSpec
   IncrementalTime(time_column: Text, lookback_days: Int, unique_key: Option(Text))
   IncrementalKey(unique_key: Text)
   Scd2(unique_key: Text, updated_at: Text)
+  Parquet(path: Option(Text), partition_by: List(Text), compression: Text)
 end
 
 struct AssetCheckSpec
@@ -112,6 +113,7 @@ struct AssetDef
   partitions: Option(Text)
   schedule: Option(Text)
   materialization: MaterializationSpec
+  export_parquet: Option(Text)
   target_table: Option(Text)
   db: Option(Text)
   checks: List(AssetCheckSpec)
@@ -248,6 +250,7 @@ fn materialization_tag(m: MaterializationSpec) : Text
     IncrementalTime(time_column: _, lookback_days: _, unique_key: _): "incremental_time"
     IncrementalKey(unique_key: _): "incremental_key"
     Scd2(unique_key: _, updated_at: _): "scd2"
+    Parquet(path: _, partition_by: _, compression: _): "parquet"
   end
 end
 
@@ -412,14 +415,18 @@ fn partition_keys(p: PartitionDef, today_utc: Date.Date) : List(Text)
   end
 end
 
-fn parse_materialization(key: Text, tbl: Map(Text, Json)) : Result(MaterializationSpec, ConfigError)
+fn parse_materialization(
+  key: Text,
+  tbl: Map(Text, Json),
+  host_env: Env
+) : Result((MaterializationSpec, List(Text)), ConfigError)
   raw = (Toml.obj_str(tbl, "materialization") or "external").trim.ascii_lowercase
   if raw == "external"
-    Ok(External)
+    Ok((External, []))
   else if raw == "view"
-    Ok(View)
+    Ok((View, []))
   else if raw == "table"
-    Ok(Table)
+    Ok((Table, []))
   else if raw == "incremental_time"
     tcol = try Toml.obj_str(tbl, "time_column").or_fail(
       ValidationError(reason: "asset '#{key}' incremental_time requires time_column")
@@ -434,30 +441,63 @@ fn parse_materialization(key: Text, tbl: Map(Text, Json)) : Result(Materializati
           None: 0
         end
     end
-    Ok(
+    Ok((
       IncrementalTime(
         time_column: tcol.trim,
         lookback_days: if lb_days < 0: 0 else: lb_days,
         unique_key: Toml.obj_str(tbl, "unique_key")
-      )
-    )
+      ),
+      []
+    ))
   else if raw == "incremental_key"
     uk = try Toml.obj_str(tbl, "unique_key").or_fail(
       ValidationError(reason: "asset '#{key}' incremental_key requires unique_key")
     )
-    Ok(IncrementalKey(unique_key: uk.trim))
+    Ok((IncrementalKey(unique_key: uk.trim), []))
   else if raw == "scd2"
     uk = try Toml.obj_str(tbl, "unique_key").or_fail(
       ValidationError(reason: "asset '#{key}' scd2 requires unique_key")
     )
     ua = (Toml.obj_str(tbl, "updated_at") or "updated_at").trim
-    Ok(Scd2(unique_key: uk.trim, updated_at: ua))
+    Ok((Scd2(unique_key: uk.trim, updated_at: ua), []))
+  else if raw == "parquet"
+    var extra_vars = []
+    pq_path = case opt_nonempty(Toml.obj_str(tbl, "parquet_path"))
+      Some(raw_p):
+        (ep, pvars) = expand_env_vars(raw_p, host_env)
+        extra_vars = extra_vars.concat(pvars)
+        trimmed = ep.trim
+        if trimmed.empty?: None else: Some(trimmed)
+      None: None
+    end
+    raw_parts = Toml.obj_str_list(tbl, "parquet_partition_by")
+    for pcol in raw_parts
+      if not valid_sql_ident?(pcol)
+        return Error(
+          ValidationError(
+            reason: "asset '#{key}' parquet_partition_by has invalid column '#{pcol}'"
+          )
+        )
+      end
+    end
+    comp = (Toml.obj_str(tbl, "parquet_compression") or "zstd").trim.ascii_lowercase
+    if not ["zstd", "snappy", "gzip", "uncompressed"].contains?(comp)
+      return Error(
+        ValidationError(
+          reason: "asset '#{key}' parquet_compression must be zstd, snappy, gzip, or uncompressed (got '#{comp}')"
+        )
+      )
+    end
+    Ok((
+      Parquet(path: pq_path, partition_by: raw_parts.map(fn(c) c.trim end), compression: comp),
+      extra_vars.unique
+    ))
   else
     Error(ValidationError(reason: "asset '#{key}' has unknown materialization '#{raw}'"))
   end
 end
 
-fn parse_asset(key: Text, tbl: Map(Text, Json)) : Result(AssetDef, ConfigError)
+fn parse_asset(key: Text, tbl: Map(Text, Json), host_env: Env) : Result((AssetDef, List(Text)), ConfigError)
   dana_path = Toml.obj_str(tbl, "dana")
   sql_path = Toml.obj_str(tbl, "sql")
   keel_tool = Toml.obj_str(tbl, "keel")
@@ -505,13 +545,20 @@ fn parse_asset(key: Text, tbl: Map(Text, Json)) : Result(AssetDef, ConfigError)
     None: Unit
   end
 
-  mat = try parse_materialization(key, tbl)
+  (mat, mat_vars) = try parse_materialization(key, tbl, host_env)
+  (exp_pq_opt, exp_vars) = case opt_nonempty(Toml.obj_str(tbl, "export_parquet"))
+    Some(ep_raw):
+      (exp_v, evars) = expand_env_vars(ep_raw, host_env)
+      t = exp_v.trim
+      (if t.empty?: None else: Some(t), evars)
+    None: (None, [])
+  end
 
   var checks = parse_asset_checks(tbl)
   guards = parse_guardrails(tbl)
   timeout_sec = parse_timeout_sec(tbl)
 
-  Ok(
+  Ok((
     AssetDef(
       key: key,
       group: (Toml.obj_str(tbl, "group") or "default").trim,
@@ -522,6 +569,7 @@ fn parse_asset(key: Text, tbl: Map(Text, Json)) : Result(AssetDef, ConfigError)
       partitions: Toml.obj_str(tbl, "partitions"),
       schedule: sched,
       materialization: mat,
+      export_parquet: exp_pq_opt,
       target_table: Toml.obj_str(tbl, "target_table"),
       db: Toml.obj_str(tbl, "db"),
       checks: checks,
@@ -533,8 +581,9 @@ fn parse_asset(key: Text, tbl: Map(Text, Json)) : Result(AssetDef, ConfigError)
       concurrency_key: Toml.obj_str(tbl, "concurrency_key"),
       tags: Toml.obj_str_list(tbl, "tags"),
       raw_toml_sig: Json.Object(tbl).to_text
-    )
-  )
+    ),
+    mat_vars.concat(exp_vars).unique
+  ))
 end
 
 fn parse_asset_checks(tbl: Map(Text, Json)) : List(AssetCheckSpec)
@@ -718,9 +767,9 @@ fn parse_sources(
           Some(k) if not k.trim.empty?: k.trim.ascii_lowercase
           Some(_) | None: (Toml.obj_str(tbl, "connector") or "").trim.ascii_lowercase
         end
-        if not ["rest", "file", "sql"].contains?(conn)
+        if not ["rest", "file", "sql", "parquet"].contains?(conn)
           return Error(
-            ValidationError(reason: "source '#{skey}' kind must be 'rest', 'file', or 'sql' (got '#{conn}')")
+            ValidationError(reason: "source '#{skey}' kind must be 'rest', 'file', 'sql', or 'parquet' (got '#{conn}')")
           )
         end
 
@@ -732,7 +781,13 @@ fn parse_sources(
         end
         secret_vars = secret_vars.concat(url_vars)
 
-        path_opt = opt_nonempty(Toml.obj_str(tbl, "path"))
+        (path_opt, path_vars) = case opt_nonempty(Toml.obj_str(tbl, "path"))
+          Some(p_raw):
+            (exp_p, pv) = expand_env_vars(p_raw, host_env)
+            (Some(exp_p.trim), pv)
+          None: (None, [])
+        end
+        secret_vars = secret_vars.concat(path_vars)
 
         var hdrs = {}
         for (hk, hv) in Toml.obj_str_map(tbl, "headers").entries
@@ -741,8 +796,9 @@ fn parse_sources(
           secret_vars = secret_vars.concat(hvs)
         end
 
-        fmt = (Toml.obj_str(tbl, "format") or "auto").trim.ascii_lowercase
-        if not ["auto", "json", "jsonl", "csv"].contains?(fmt)
+        default_fmt = if conn == "parquet": "parquet" else: "auto"
+        fmt = (Toml.obj_str(tbl, "format") or default_fmt).trim.ascii_lowercase
+        if not ["auto", "json", "jsonl", "csv", "parquet"].contains?(fmt)
           return Error(ValidationError(reason: "source '#{skey}' has unsupported format '#{fmt}'"))
         end
 
@@ -825,9 +881,9 @@ fn parse_sources(
             None:
               return Error(ValidationError(reason: "rest source '#{skey}' requires url"))
           end
-        else if conn == "file"
+        else if conn == "file" or conn == "parquet"
           if path_opt is None and url_opt is None
-            return Error(ValidationError(reason: "file source '#{skey}' requires path or url"))
+            return Error(ValidationError(reason: "#{conn} source '#{skey}' requires path or url"))
           end
         else
           if src_uri_opt is None and src_db_opt is None
@@ -858,9 +914,16 @@ fn parse_sources(
         end
 
         wmode = (Toml.obj_str(tbl, "write_mode") or "replace").trim.ascii_lowercase
-        if not ["replace", "append", "merge"].contains?(wmode)
+        if not ["replace", "append", "merge", "view"].contains?(wmode)
           return Error(
-            ValidationError(reason: "source '#{skey}' write_mode must be replace, append, or merge")
+            ValidationError(reason: "source '#{skey}' write_mode must be replace, append, merge, or view")
+          )
+        end
+        if wmode == "view" and not (conn == "parquet" or (conn == "file" and fmt == "parquet"))
+          return Error(
+            ValidationError(
+              reason: "source '#{skey}' write_mode='view' is only supported for Parquet sources"
+            )
           )
         end
         pk_opt = opt_nonempty(Toml.obj_str(tbl, "primary_key"))
@@ -979,7 +1042,8 @@ fn parse_sources(
             deps: [],
             partitions: None,
             schedule: sched,
-            materialization: Table,
+            materialization: if wmode == "view": View else: Table,
+            export_parquet: None,
             target_table: Some(target_tbl),
             db: db_opt,
             checks: parse_asset_checks(tbl),
@@ -1372,7 +1436,8 @@ fn parse_manifest_text(src: Text, host_env: Env) : Result(Manifest, ConfigError)
   for (ak, av) in Toml.obj_table(doc, "asset").entries
     case av
       Json.Object(atbl):
-        adef = try parse_asset(ak, atbl)
+        (adef, avars) = try parse_asset(ak, atbl, host_env)
+        discovered = discovered.concat(avars)
         case adef.partitions
           Some(pname):
             if not parts.has?(pname)
@@ -1872,6 +1937,66 @@ test "load_manifest handles includes, env expansion, runkeel/dbt import, and sca
   ) is Error(_)
   assert parse_manifest_text(
     "[asset.a]\ncmd = \"true\"\n[contract.bad_ident]\nasset = \"a\"\nnot_null = [\"col; DROP TABLE a\"]\n",
+    Env.of({})
+  ) is Error(_)
+
+  # DuckDB & Parquet materialization, export_parquet, and zero-copy [source.*] Parquet view
+  m_duck = case parse_manifest_text(
+    """
+    [project]
+    name = "lakehouse-test"
+
+    [env.local]
+    db = { Lake = "duckdb://.danaflow/lake.duckdb" }
+
+    [source.ext_events]
+    kind = "parquet"
+    path = "s3://$LAKE_BUCKET/events/*.parquet"
+    write_mode = "view"
+    db = "Lake"
+
+    [asset.mart_kpis]
+    sql = "sql/mart_kpis.sql"
+    dialect = "duckdb"
+    db = "Lake"
+    materialization = "parquet"
+    parquet_path = ".danaflow/lake/mart_kpis"
+    parquet_partition_by = ["term", "department"]
+    parquet_compression = "zstd"
+    export_parquet = "exports/mart_kpis.parquet"
+    deps = ["ext_events"]
+    """,
+    Env.of({"LAKE_BUCKET": "acme-lake"})
+  )
+    Ok(v): v
+    Error(_ce): stop "duckdb manifest failed"
+  end
+  assert m_duck.sources.size == 1
+  s_ext = m_duck.sources.first or stop "ext_events"
+  assert s_ext.connector == "parquet"
+  assert s_ext.format == "parquet"
+  assert s_ext.write_mode == "view"
+  assert s_ext.path == Some("s3://acme-lake/events/*.parquet")
+  assert m_duck.discovered_secret_vars.contains?("LAKE_BUCKET")
+  a_mk = m_duck.assets.find(fn(a) a.key == "mart_kpis" end) or stop "mart_kpis"
+  assert materialization_tag(a_mk.materialization) == "parquet"
+  assert a_mk.export_parquet == Some("exports/mart_kpis.parquet")
+  case a_mk.materialization
+    Parquet(path: pq_p, partition_by: pq_parts, compression: pq_c):
+      assert pq_p == Some(".danaflow/lake/mart_kpis")
+      assert pq_parts == ["term", "department"]
+      assert pq_c == "zstd"
+    External | View | Table | IncrementalTime(time_column: _, lookback_days: _, unique_key: _) | IncrementalKey(
+      unique_key: _
+    ) | Scd2(unique_key: _, updated_at: _):
+      stop "expected Parquet materialization"
+  end
+  assert parse_manifest_text(
+    "[asset.a]\nsql = \"a.sql\"\nmaterialization = \"parquet\"\nparquet_compression = \"lz4\"\n",
+    Env.of({})
+  ) is Error(_)
+  assert parse_manifest_text(
+    "[source.s]\nkind = \"rest\"\nurl = \"https://example.com\"\nwrite_mode = \"view\"\n",
     Env.of({})
   ) is Error(_)
 end

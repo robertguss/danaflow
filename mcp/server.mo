@@ -1,5 +1,5 @@
 ## Streamable HTTP MCP (2025-03-26) control-plane server built on `Arvo.Mcp`.
-## Exposes 31 inspection/planning/ingestion/metrics/contracts/copilot/ci-diff/stage/execution tools and 7 resources with live SSE sync.
+## Exposes 33 inspection/planning/ingestion/metrics/contracts/copilot/lakehouse/ci-diff/stage/execution tools and 7 resources with live SSE sync.
 module Mcp.Server
 expose server_info,
 tool_defs,
@@ -55,7 +55,7 @@ fn str_array_prop(desc: Text) : Json
   })
 end
 
-## Exactly 18 MCP tools for AI-native pipeline exploration, triage, staging, and promotion.
+## Exactly 33 MCP tools for AI-native pipeline exploration, lakehouse Parquet ops, triage, staging, and promotion.
 fn tool_defs() : List(Mcp.ToolDef)
   [
     Mcp.ToolDef(
@@ -396,6 +396,33 @@ fn tool_defs() : List(Mcp.ToolDef)
           "contract_key": str_prop("Optional contract key")
         },
         []
+      ),
+      read_only?: true
+    ),
+    Mcp.ToolDef(
+      name: "danaflow_export_parquet",
+      description: "Export a materialized SQLite or DuckDB asset relation into ZSTD Parquet (local file, Hive-partitioned dir, or S3/R2 URI).",
+      input_schema: Mcp.object_schema(
+        {
+          "asset_key": str_prop("Asset key to export"),
+          "output_path": str_prop("Optional output path or s3:// / r2:// URI (default .danaflow/exports/<asset>.parquet)"),
+          "partition_by": str_array_prop("Optional partition column names for Hive-partitioned Parquet directory"),
+          "compression": str_prop("Optional compression codec: zstd (default), snappy, gzip, uncompressed"),
+          "virtual_env": str_prop("Optional Virtual Env override (default active env e.g. prod)")
+        },
+        ["asset_key"]
+      ),
+      read_only?: false
+    ),
+    Mcp.ToolDef(
+      name: "danaflow_inspect_parquet",
+      description: "Zero-copy inspect a local, glob, Hive-partitioned directory, or S3/R2 Parquet dataset for schema, row count, row groups, byte size, and sample rows.",
+      input_schema: Mcp.object_schema(
+        {
+          "path": str_prop("Local path, glob, directory, or s3:// / r2:// Parquet URI"),
+          "limit": int_prop("Max sample rows (1..100, default 10)")
+        },
+        ["path"]
       ),
       read_only?: true
     )
@@ -1346,6 +1373,50 @@ fn handle_mcp(
               rpc_id,
               "Recommended #{dossier.recommended_actions.size} safe remediation action(s) for #{dossier.target_key} (#{dossier.severity}).",
               Some(out_j)
+            )
+        end
+      else if name == "danaflow_export_parquet"
+        ak = (args.text_at("asset_key") or "").trim
+        return Mcp.tool_error(rpc_id, "asset_key is required") if ak.empty?
+        var pcols = []
+        for item in args.list_at("partition_by") or []
+          case item
+            Json.String(s) if not s.trim.empty?: pcols = pcols.append(s.trim)
+            Json.Null | Json.Boolean(_) | Json.Number(_) | Json.String(_) | Json.Array(_) | Json.Object(_):
+              Unit
+          end
+        end
+        case Runner.export_asset_parquet(
+          rf,
+          cmd,
+          net,
+          env,
+          ak,
+          args.text_at("output_path"),
+          pcols,
+          args.text_at("compression"),
+          args.text_at("virtual_env")
+        )
+          Error(e): Mcp.tool_error(rpc_id, e)
+          Ok(rep):
+            rc = rep.int_at("row_count") or 0
+            out_p = rep.text_at("output") or ""
+            resp = Mcp.tool_ok(rpc_id, "Exported #{rc} row(s) of #{ak} to #{out_p}.", Some(rep))
+            publish_live(resp, "mcp.parquet_exported")
+        end
+      else if name == "danaflow_inspect_parquet"
+        pq_path = (args.text_at("path") or "").trim
+        return Mcp.tool_error(rpc_id, "path is required") if pq_path.empty?
+        lim = args.int_at("limit") or 10
+        case Runner.inspect_parquet_path(rf, cmd, net, env, pq_path, lim)
+          Error(e): Mcp.tool_error(rpc_id, e)
+          Ok(rep):
+            rc = rep.int_at("row_count") or 0
+            ncols = (rep.list_at("columns") or []).size
+            Mcp.tool_ok(
+              rpc_id,
+              "Parquet #{pq_path}: #{rc} row(s), #{ncols} column(s).",
+              Some(rep)
             )
         end
       else

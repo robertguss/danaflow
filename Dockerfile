@@ -32,7 +32,7 @@ ENV PATH="/app/bin:/usr/local/bin:${PATH}" \
     DANAFLOW_DB_PATH="/var/data/danaflow.modb" \
     PORT="8095"
 
-RUN chmod +x /app/bin/danaflow /app/bin/danaflow-runner.py /app/bin/danaflow-pg.py
+RUN chmod +x /app/bin/danaflow /app/bin/danaflow-runner.py /app/bin/danaflow-pg.py /app/bin/danaflow-duckdb.py /app/bin/danaflow-ingest.py /app/bin/danaflow-github.py
 
 EXPOSE 8095
 

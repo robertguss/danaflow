@@ -1,0 +1,95 @@
+[project]
+name = "duckdb-lakehouse"
+default_env = "local"
+
+[env.local]
+db = { Lake = "duckdb://.danaflow/lakehouse.duckdb" }
+virtual_env = "prod"
+auth = "off"
+
+[env.prod]
+db = { Lake = "duckdb://.danaflow/lakehouse.duckdb" }
+virtual_env = "prod"
+auth = "required"
+
+[source.raw_events]
+kind = "file"
+description = "Synthetic zero-PII academic assessment events CSV demonstrating DuckDB quarantine ingestion"
+owner = "data-eng"
+path = "data/raw_events.csv"
+db = "Lake"
+target_table = "raw_events"
+write_mode = "replace"
+drift_policy = "quarantine"
+schema = { event_id = "text", student_id = "text", term = "text", department = "text", score = "float", status = "text" }
+tags = ["academic"]
+
+[asset.stg_events]
+group = "staging"
+description = "Cleaned assessment events inside a DuckDB Virtual Data Environment table"
+owner = "data-eng"
+sql = "sql/stg_events.sql"
+dialect = "duckdb"
+db = "Lake"
+materialization = "table"
+target_table = "stg_events"
+deps = ["raw_events"]
+checks = [
+  { name = "sqlkeel_duckdb_lint", kind = "sqlkeel", blocking = false }
+]
+
+[asset.mart_department_scores]
+group = "marts"
+description = "Row-level Hive-partitioned ZSTD Parquet lakehouse mart queried zero-copy via DuckDB"
+owner = "ir-team"
+sql = "sql/mart_department_scores.sql"
+dialect = "duckdb"
+db = "Lake"
+materialization = "parquet"
+parquet_path = ".danaflow/lake/mart_department_scores"
+parquet_partition_by = ["term"]
+parquet_compression = "zstd"
+deps = ["stg_events"]
+tags = ["ferpa"]
+checks = [
+  { name = "sqlkeel_mart_lint", kind = "sqlkeel", blocking = false }
+]
+
+[metric.avg_score]
+asset = "mart_department_scores"
+label = "Average Score"
+description = "Mean assessment score over Hive-partitioned ZSTD Parquet (enforces FERPA k>=5 suppression)"
+measure = "avg"
+column = "score"
+format = "decimal"
+dimensions = ["term", "department", "status", "performance_band"]
+time_dimension = "term"
+privacy_tags = ["ferpa"]
+min_group_size = 5
+certified = true
+
+[metric.event_count]
+asset = "mart_department_scores"
+label = "Event Count"
+description = "Total assessment events across terms/departments (min_group_size=5)"
+measure = "count"
+format = "number"
+dimensions = ["term", "department", "status", "performance_band"]
+time_dimension = "term"
+min_group_size = 5
+certified = true
+
+[contract.mart_scores_sla]
+asset = "mart_department_scores"
+description = "Guarantees Parquet schema types, bounded score ranges, uniqueness, and 24h SLA"
+owner = "data-eng"
+consumers = ["ir-team", "executive-bi"]
+severity = "block"
+freshness_sla = "24h"
+min_rows = 20
+not_null = ["event_id", "student_id", "term", "department", "score", "status"]
+unique = ["event_id"]
+accepted_values = { status = ["completed", "enrolled"] }
+range = { score = "0.0..100.0" }
+schema = { event_id = "text", department = "text", score = "float" }
+tags = ["ferpa", "parquet"]

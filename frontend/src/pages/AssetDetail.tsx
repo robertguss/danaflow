@@ -16,6 +16,7 @@ interface PreviewPayload {
 export default function AssetDetail(props: AssetDetailPageProps) {
   const { asset } = props;
   const [busy, setBusy] = useState(false);
+  const [exporting, setExporting] = useState(false);
   const [banner, setBanner] = useState<string | null>(null);
   const [preview, setPreview] = useState<PreviewPayload | null>(null);
   const [loadingPreview, setLoadingPreview] = useState(false);
@@ -67,6 +68,41 @@ export default function AssetDetail(props: AssetDetailPageProps) {
       }
     } finally {
       setBusy(false);
+    }
+  }
+
+  async function exportParquet() {
+    setExporting(true);
+    setBanner(null);
+    const defaultOut = `.danaflow/exports/${asset.key}.parquet`;
+    try {
+      const res = await fetch(
+        `/api/assets/${encodeURIComponent(asset.key)}/export-parquet`,
+        {
+          method: "POST",
+          headers: jsonHeaders(),
+          body: JSON.stringify({
+            output_path: defaultOut,
+            compression: "zstd",
+          }),
+        },
+      );
+      const data = (await res.json()) as {
+        ok?: boolean;
+        output?: string;
+        row_count?: number;
+        size_bytes?: number;
+        reason?: string;
+      };
+      if (res.ok && data.ok) {
+        setBanner(
+          `Exported Parquet -> ${data.output ?? defaultOut} (${data.row_count ?? 0} rows, ${data.size_bytes ?? 0} B)`,
+        );
+      } else {
+        setBanner(`Parquet export failed: ${data.reason ?? res.status}`);
+      }
+    } finally {
+      setExporting(false);
     }
   }
 
@@ -146,6 +182,14 @@ export default function AssetDetail(props: AssetDetailPageProps) {
                 Open in DanaBook
               </a>
             ) : null}
+            <button
+              type="button"
+              disabled={exporting}
+              onClick={() => void exportParquet()}
+              className="rounded-lg border border-indigo-700 bg-indigo-950/60 px-3 py-2 text-xs font-semibold text-indigo-200 hover:bg-indigo-900/60"
+            >
+              {exporting ? "Exporting..." : "Export Parquet"}
+            </button>
             <button
               type="button"
               disabled={busy}
@@ -278,6 +322,7 @@ export default function AssetDetail(props: AssetDetailPageProps) {
               <div className="flex items-center justify-between text-xs text-slate-400">
                 <span>
                   Preview {preview.view ? `view: ${preview.view}` : asset.key}
+                  {preview.dialect ? ` (${preview.dialect})` : ""}
                 </span>
                 {preview.note ? <span>{preview.note}</span> : null}
               </div>

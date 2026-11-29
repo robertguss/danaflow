@@ -20,7 +20,9 @@ import math
 import os
 import re
 import sqlite3
+import subprocess
 import sys
+import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -72,10 +74,47 @@ def _sqlite_path_from_uri(uri: str) -> str | None:
     return None
 
 
+def _is_duckdb_uri(uri: str) -> bool:
+    clean = uri.strip().lower()
+    return (
+        clean.startswith(("duckdb://", "duckdb:", "md:", "motherduck:"))
+        or clean == ":memory:"
+        or clean.endswith((".duckdb", ".ddb"))
+    )
+
+
+def _detect_dialect(uri: str) -> str:
+    if _sqlite_path_from_uri(uri) is not None:
+        return "sqlite"
+    if _is_duckdb_uri(uri):
+        return "duckdb"
+    return "postgres"
+
+
+def _duckdb_helper_path() -> str:
+    here = os.path.dirname(os.path.abspath(__file__))
+    return os.path.join(here, "danaflow-duckdb.py")
+
+
+def _run_duckdb_helper(args: list[str]) -> Any:
+    proc = subprocess.run(
+        [sys.executable, _duckdb_helper_path(), *args],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+    if proc.returncode != 0:
+        msg = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
+        raise IngestError(f"DuckDB helper failed: {msg}")
+    raw = proc.stdout.strip()
+    return json.loads(raw) if raw else {}
+
+
 def _resolve_relation(raw_target: str, virtual_env: str, dialect: str) -> tuple[str | None, str, str]:
     clean_env = _sanitize_ident(virtual_env or "prod")
     raw = raw_target.strip().strip('"')
-    if dialect == "postgres":
+    if dialect in ("postgres", "duckdb"):
         if "." in raw and clean_env == "prod":
             sch, tbl = raw.split(".", 1)
             sch_s, tbl_s = _sanitize_ident(sch), _sanitize_ident(tbl)
@@ -257,12 +296,33 @@ def _fetch_rest(spec: dict[str, Any], full_refresh: bool) -> tuple[list[dict[str
     return all_rows, pages_fetched
 
 
+def _is_parquet_location(fmt: str, loc: str) -> bool:
+    fmt_l = (fmt or "").strip().lower()
+    if fmt_l == "parquet":
+        return True
+    low = loc.strip().lower().split("?", 1)[0]
+    if low.endswith((".parquet", ".pq")):
+        return True
+    if fmt_l == "auto" and low.startswith(("s3://", "r2://", "gs://", "az://", "abfs://", "hf://")):
+        return True
+    return False
+
+
 def _fetch_file(spec: dict[str, Any]) -> tuple[list[dict[str, Any]], int]:
     fmt = spec.get("format") or "auto"
     records_path = spec.get("records_path")
     path = spec.get("path")
     url = spec.get("url")
     if path:
+        if _is_parquet_location(fmt, path):
+            if not path.lower().startswith(("s3://", "r2://", "gs://", "az://", "abfs://", "hf://")) and not any(
+                ch in path for ch in "*?["
+            ) and not os.path.exists(path):
+                raise IngestError(f"parquet source path not found: {path}")
+            rows = _run_duckdb_helper(["read-parquet-json", "--path", path])
+            if not isinstance(rows, list):
+                raise IngestError("expected JSON array from DuckDB parquet reader")
+            return rows, 1
         if not os.path.exists(path):
             raise IngestError(f"source file not found: {path}")
         with open(path, "rb") as f:
@@ -270,6 +330,11 @@ def _fetch_file(spec: dict[str, Any]) -> tuple[list[dict[str, Any]], int]:
         rows, _ = _decode_payload_records(raw, fmt, records_path, path)
         return rows, 1
     if url:
+        if _is_parquet_location(fmt, url):
+            rows = _run_duckdb_helper(["read-parquet-json", "--path", url])
+            if not isinstance(rows, list):
+                raise IngestError("expected JSON array from DuckDB parquet reader")
+            return rows, 1
         headers = {"User-Agent": "danaflow-ingest/0.3"}
         for k, v in (spec.get("headers") or {}).items():
             headers[str(k)] = str(v)
@@ -330,6 +395,12 @@ def _fetch_sql(spec: dict[str, Any], full_refresh: bool, pg_mod: Any) -> tuple[l
             return [dict(r) for r in cur.fetchall()], 1
         finally:
             conn.close()
+
+    if _is_duckdb_uri(uri):
+        rows = _run_duckdb_helper(["query-json", "--uri", uri, "--sql", sql])
+        if not isinstance(rows, list):
+            raise IngestError("expected JSON array from DuckDB sql query")
+        return rows, 1
 
     with pg_mod.PgClient(uri) as client:
         rsets = client.simple_query(sql)
@@ -885,12 +956,62 @@ def _write_postgres(
         return f"{sch}.{tbl_s}", f"{q_sch}.{q_tbl_s}", before_rc, after_rc or 0, before_cols, after_cols
 
 
+def _write_duckdb(
+    uri: str,
+    target_rel_raw: str,
+    quarantine_rel_raw: str,
+    virtual_env: str,
+    write_mode: str,
+    primary_key: str | None,
+    schema: dict[str, str],
+    rows: list[dict[str, Any]],
+    quarantined: list[dict[str, Any]],
+    source_key: str,
+    run_id: str,
+    ingested_at: str,
+) -> tuple[str, str, int | None, int, list[str], list[str]]:
+    payload = {
+        "target_uri": uri,
+        "target_table": target_rel_raw,
+        "quarantine_table": quarantine_rel_raw,
+        "virtual_env": virtual_env,
+        "write_mode": write_mode,
+        "primary_key": primary_key,
+        "schema": schema,
+        "rows": rows,
+        "quarantined": quarantined,
+        "source_key": source_key,
+        "run_id": run_id,
+        "ingested_at": ingested_at,
+    }
+    tmp_path = ""
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False, encoding="utf-8") as tf:
+            json.dump(payload, tf, separators=(",", ":"), default=str)
+            tmp_path = tf.name
+        res = _run_duckdb_helper(["write-table", "--spec-file", tmp_path])
+        return (
+            str(res["relation"]),
+            str(res["quarantine_relation"]),
+            res.get("before_row_count"),
+            int(res.get("after_row_count") or 0),
+            list(res.get("before_columns") or []),
+            list(res.get("after_columns") or []),
+        )
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+
+
 def run_sync(spec: dict[str, Any]) -> dict[str, Any]:
     connector = (spec.get("connector") or "").lower()
     source_key = spec["source_key"]
     full_refresh = bool(spec.get("full_refresh"))
     target_uri = spec.get("target_uri") or "sqlite://.danaflow/warehouse.sqlite"
-    dialect = "sqlite" if _sqlite_path_from_uri(target_uri) is not None else "postgres"
+    dialect = _detect_dialect(target_uri)
     virtual_env = spec.get("virtual_env") or "prod"
     write_mode = (spec.get("write_mode") or "replace").lower()
     drift_policy = (spec.get("drift_policy") or "evolve").lower()
@@ -902,15 +1023,58 @@ def run_sync(spec: dict[str, Any]) -> dict[str, Any]:
     run_id = spec.get("run_id") or "manual"
     ingested_at = spec.get("ingested_at") or dt.datetime.now(dt.timezone.utc).isoformat().replace("+00:00", "Z")
 
-    pg_mod = _load_pg_module() if (dialect == "postgres" or connector == "sql") else None
+    if write_mode == "view":
+        if dialect != "duckdb":
+            raise IngestError("write_mode='view' zero-copy Parquet registration requires a duckdb:// target URI")
+        tmp_path = ""
+        try:
+            with tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False, encoding="utf-8") as tf:
+                json.dump(spec, tf, separators=(",", ":"), default=str)
+                tmp_path = tf.name
+            res = _run_duckdb_helper(["register-parquet-view", "--spec-file", tmp_path])
+        finally:
+            if tmp_path and os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
+        after_rc = int(res.get("after_row_count") or 0)
+        return {
+            "ok": True,
+            "source_key": source_key,
+            "connector": connector,
+            "relation": str(res["relation"]),
+            "quarantine_relation": str(res["quarantine_relation"]),
+            "dialect": dialect,
+            "write_mode": write_mode,
+            "drift_policy": drift_policy,
+            "pages_fetched": 1,
+            "rows_fetched": after_rc,
+            "rows_loaded": after_rc,
+            "row_count": after_rc,
+            "quarantine_rows": 0,
+            "new_watermark": prior_watermark,
+            "schema": res.get("schema") or {},
+            "drift_events": [],
+            "before_row_count": res.get("before_row_count"),
+            "after_row_count": after_rc,
+            "before_columns": list(res.get("before_columns") or []),
+            "after_columns": list(res.get("after_columns") or []),
+            "error": None,
+        }
+
+    src_uri_for_sql = spec.get("source_uri") or ""
+    need_pg = dialect == "postgres" or (connector == "sql" and _detect_dialect(src_uri_for_sql) == "postgres")
+    pg_mod = _load_pg_module() if need_pg else None
 
     if connector == "rest":
         fetched_rows, pages = _fetch_rest(spec, full_refresh)
         is_csv_like = (spec.get("format") or "").lower() == "csv"
-    elif connector == "file":
-        fetched_rows, pages = _fetch_file(spec)
-        fmt_l = (spec.get("format") or "auto").lower()
-        hint = (spec.get("path") or spec.get("url") or "").lower()
+    elif connector in ("file", "parquet"):
+        eff_spec = spec if connector == "file" else {**spec, "format": "parquet"}
+        fetched_rows, pages = _fetch_file(eff_spec)
+        fmt_l = (eff_spec.get("format") or "auto").lower()
+        hint = (eff_spec.get("path") or eff_spec.get("url") or "").lower()
         is_csv_like = fmt_l == "csv" or (fmt_l == "auto" and hint.endswith(".csv"))
     elif connector == "sql":
         fetched_rows, pages = _fetch_sql(spec, full_refresh, pg_mod)
@@ -926,6 +1090,21 @@ def run_sync(spec: dict[str, Any]) -> dict[str, Any]:
     # Do not wipe existing append/merge table when no schema could be inferred on an empty batch
     if dialect == "sqlite":
         rel_name, q_rel_name, before_rc, after_rc, before_cols, after_cols = _write_sqlite(
+            target_uri,
+            target_table,
+            quarantine_table,
+            virtual_env,
+            write_mode,
+            primary_key,
+            evolved_schema,
+            valid_rows,
+            quarantined,
+            source_key,
+            run_id,
+            ingested_at,
+        )
+    elif dialect == "duckdb":
+        rel_name, q_rel_name, before_rc, after_rc, before_cols, after_cols = _write_duckdb(
             target_uri,
             target_table,
             quarantine_table,

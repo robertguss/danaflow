@@ -16,7 +16,10 @@ preview_asset_data,
 trigger_sensor_if_due,
 run_cron_scheduler_tick,
 run_worker_tick,
-build_lineage_payload
+build_lineage_payload,
+is_safe_lakehouse_path?,
+export_asset_parquet,
+inspect_parquet_path
 
 use Arvo.Live
 use Command
@@ -26,7 +29,9 @@ use Engine.Dag{ExecutionPlan}
 use Engine.Diff
 use Engine.Executor
 use Engine.Introspect
+use Engine.Metrics
 use Engine.Proc
+use Engine.Scrub
 use Engine.Venv{EnvBinding}
 use Http
 use Json
@@ -73,21 +78,6 @@ fn pid_epoch(env: Env) : Text
   if raw.empty?: "local_epoch" else: raw
 end
 
-fn sqlite_path_from_uri(uri: Text) : Option(Text)
-  clean = uri.trim
-  if clean.starts_with?("sqlite:///")
-    clean.drop_prefix("sqlite:///")
-  else if clean.starts_with?("sqlite://")
-    clean.drop_prefix("sqlite://")
-  else if clean.starts_with?("sqlite:")
-    clean.drop_prefix("sqlite:")
-  else if clean.ends_with?(".sqlite") or clean.ends_with?(".db") or clean.ends_with?(".sqlite3")
-    Some(clean)
-  else
-    None
-  end
-end
-
 ## Returns primary DB `(uri, dialect)` for Virtual Environment DDL execution.
 fn resolve_db_uri_and_dialect(m: Manifest, env_name: Text) : (Text, Text)
   dbs = resolve_db_bindings(m, env_name)
@@ -95,8 +85,7 @@ fn resolve_db_uri_and_dialect(m: Manifest, env_name: Text) : (Text, Text)
     Some((_, u)): u
     None: "sqlite://.danaflow/warehouse.sqlite"
   end
-  dialect = if uri.contains?("postgres"): "postgres" else: "sqlite"
-  (uri, dialect)
+  (uri, Venv.dialect_from_uri(uri))
 end
 
 fn ensure_dot_danaflow(files: Files) : Unit
@@ -423,19 +412,29 @@ fn execute_promote_sql(
   (uri, dialect) = resolve_db_uri_and_dialect(m, env_name)
   stmts = Venv.build_promote_sql(target_env, bindings, dialect)
   sql_txt = stmts.join("\n")
-  res = case sqlite_path_from_uri(uri)
-    Some(sq_path):
-      Proc.run_proc(cmd, net, env, wrapper, "sqlite3", [sq_path, sql_txt], 30)
-    None:
-      Proc.run_proc(
-        cmd,
-        net,
-        env,
-        wrapper,
-        "python3",
-        [Executor.pg_helper_path(env), "exec", "--uri", uri, "--sql", sql_txt],
-        30
-      )
+  res = if dialect == "sqlite"
+    sq_path = Venv.sqlite_path_from_uri(uri) or ".danaflow/warehouse.sqlite"
+    Proc.run_proc(cmd, net, env, wrapper, "sqlite3", [sq_path, sql_txt], 30)
+  else if dialect == "duckdb"
+    Proc.run_proc(
+      cmd,
+      net,
+      env,
+      wrapper,
+      "python3",
+      [Executor.duckdb_helper_path(env), "exec", "--uri", uri, "--sql", sql_txt],
+      30
+    )
+  else
+    Proc.run_proc(
+      cmd,
+      net,
+      env,
+      wrapper,
+      "python3",
+      [Executor.pg_helper_path(env), "exec", "--uri", uri, "--sql", sql_txt],
+      30
+    )
   end
   case res
     Ok(out):
@@ -529,55 +528,56 @@ fn preview_sql_relation(
   vname: Text
 ) : Result(Json, Text)
   q = "SELECT * FROM #{vname} LIMIT 25;"
-  case sqlite_path_from_uri(uri)
-    Some(sq_path):
-      case Proc.run_proc(cmd, net, env, [], "sqlite3", ["-json", sq_path, q], 10)
-        Ok(out) if out.status == 0:
-          rows_j = case Json.parse(out.stdout)
-            Ok(j): j
-            Error(_): Json.Array([])
-          end
-          Ok(Json.Object({"view": Json.String(vname), "dialect": Json.String(dialect), "rows": rows_j}))
-        Ok(out):
-          Ok(Json.Object({"view": Json.String(vname), "rows": Json.Array([]), "note": Json.String(out.stderr)}))
-        Error(ce):
-          Ok(Json.Object({"view": Json.String(vname), "rows": Json.Array([]), "note": Json.String("#{ce}")}))
+  eff_dial = Venv.dialect_from_uri(uri)
+  proc_res = if eff_dial == "sqlite"
+    sq_path = Venv.sqlite_path_from_uri(uri) or ".danaflow/warehouse.sqlite"
+    Proc.run_proc(cmd, net, env, [], "sqlite3", ["-json", sq_path, q], 10)
+  else if eff_dial == "duckdb"
+    Proc.run_proc(
+      cmd,
+      net,
+      env,
+      [],
+      "python3",
+      [Executor.duckdb_helper_path(env), "query-json", "--uri", uri, "--sql", q],
+      20
+    )
+  else
+    Proc.run_proc(
+      cmd,
+      net,
+      env,
+      [],
+      "python3",
+      [Executor.pg_helper_path(env), "query-json", "--uri", uri, "--sql", q],
+      15
+    )
+  end
+  case proc_res
+    Ok(out) if out.status == 0:
+      rows_j = case Json.parse(out.stdout)
+        Ok(j): j
+        Error(_): Json.Array([])
       end
-    None:
-      case Proc.run_proc(
-        cmd,
-        net,
-        env,
-        [],
-        "python3",
-        [Executor.pg_helper_path(env), "query-json", "--uri", uri, "--sql", q],
-        15
+      Ok(Json.Object({"view": Json.String(vname), "dialect": Json.String(dialect), "rows": rows_j}))
+    Ok(out):
+      Ok(
+        Json.Object({
+          "view": Json.String(vname),
+          "dialect": Json.String(dialect),
+          "rows": Json.Array([]),
+          "note": Json.String(out.stderr)
+        })
       )
-        Ok(out) if out.status == 0:
-          rows_j = case Json.parse(out.stdout)
-            Ok(j): j
-            Error(_): Json.Array([])
-          end
-          Ok(Json.Object({"view": Json.String(vname), "dialect": Json.String(dialect), "rows": rows_j}))
-        Ok(out):
-          Ok(
-            Json.Object({
-              "view": Json.String(vname),
-              "dialect": Json.String(dialect),
-              "rows": Json.Array([]),
-              "note": Json.String(out.stderr)
-            })
-          )
-        Error(ce):
-          Ok(
-            Json.Object({
-              "view": Json.String(vname),
-              "dialect": Json.String(dialect),
-              "rows": Json.Array([]),
-              "note": Json.String("#{ce}")
-            })
-          )
-      end
+    Error(ce):
+      Ok(
+        Json.Object({
+          "view": Json.String(vname),
+          "dialect": Json.String(dialect),
+          "rows": Json.Array([]),
+          "note": Json.String("#{ce}")
+        })
+      )
   end
 end
 
@@ -595,22 +595,16 @@ fn preview_asset_data(
   asset = try m.assets.find(fn(a) a.key == asset_key end).or_fail("asset '#{asset_key}' not found")
   env_name = env_name_from_env(env)
   prof = active_env_profile(m, env_name)
-  (default_uri, default_dialect) = resolve_db_uri_and_dialect(m, env_name)
-  dbs = resolve_db_bindings(m, env_name)
-  uri = case asset.db
-    Some(dn): dbs.get(dn) or default_uri
-    None: default_uri
-  end
-  dialect = if uri.contains?("postgres"): "postgres" else: default_dialect
+  (uri, dialect) = Metrics.resolve_asset_db(m, asset, env_name)
 
   case asset.kind
-    SqlAsset(file: _, dialect: sq_dial, db: _):
+    SqlAsset(file: _, dialect: _, db: _):
       tbl = asset.target_table or asset.key
-      vname = Venv.env_view_name(prof.virtual_env, tbl, sq_dial)
+      vname = Venv.env_view_name(prof.virtual_env, tbl, dialect)
       preview_sql_relation(cmd, net, env, uri, dialect, vname)
     SourceAsset(source_key: _, connector: _):
       tbl = asset.target_table or asset.key
-      vname = if tbl.contains?(".")
+      vname = if dialect == "postgres" and tbl.contains?(".") and prof.virtual_env == "prod"
         tbl
       else
         Venv.env_view_name(prof.virtual_env, tbl, dialect)
@@ -841,4 +835,167 @@ fn build_lineage_payload(
       "blast_radius": blast.to_json
     })
   )
+end
+
+fn has_remote_lake_scheme?(raw: Text) : Bool
+  low = raw.trim.ascii_lowercase
+  [
+    "s3://",
+    "r2://",
+    "gs://",
+    "az://",
+    "abfs://",
+    "hf://",
+    "https://",
+    "http://"
+  ].any?(fn(s) low.starts_with?(s) end)
+end
+
+## Validates relative workspace paths and remote object-store URIs without traversal or quotes.
+fn is_safe_lakehouse_path?(raw: Text) : Bool
+  s = raw.trim
+  return false if s.empty?
+  return false if s.contains?("\n") or s.contains?("\r") or s.contains?("'") or s.contains?("\"") or s.contains?(";")
+  return false if s.contains?("..")
+  if has_remote_lake_scheme?(s)
+    parts = s.split("://")
+    tail = parts.get(1) or ""
+    return not tail.trim.empty?
+  end
+  return false if s.starts_with?("/") or s.starts_with?("~")
+  true
+end
+
+## Exports a materialized SQLite or DuckDB asset relation to ZSTD Parquet (local or S3/R2).
+fn export_asset_parquet(
+  rf: ReadFiles,
+  cmd: Command,
+  net: Network,
+  env: Env,
+  asset_key: Text,
+  output_opt: Option(Text),
+  partition_by: List(Text),
+  compression_opt: Option(Text),
+  venv_opt: Option(Text)
+) : Result(Json, Text)
+  m = try Config.load_manifest(rf, manifest_path(env), env).map_error(
+    fn(e) Config.config_err_text(e) end
+  )
+  clean_k = asset_key.trim
+  asset = try m.assets.find(fn(a) a.key == clean_k end).or_fail("asset '#{clean_k}' not found")
+  env_name = env_name_from_env(env)
+  prof = active_env_profile(m, env_name)
+  wrapper = resolve_wrapper(m, env_name)
+  secrets = Scrub.collect_env_secrets(env, m.discovered_secret_vars)
+
+  target_venv = case venv_opt
+    Some(v) if not v.trim.empty?: v.trim
+    Some(_) | None: prof.virtual_env
+  end
+  out_path = case output_opt
+    Some(o) if not o.trim.empty?: o.trim
+    Some(_) | None: ".danaflow/exports/#{asset.key}.parquet"
+  end
+  return Error("unsafe parquet output path '#{out_path}'") if not is_safe_lakehouse_path?(out_path)
+
+  comp = (compression_opt or "zstd").trim.ascii_lowercase
+  if not ["zstd", "snappy", "gzip", "uncompressed"].contains?(comp)
+    return Error("unsupported compression '#{comp}' (allowed: zstd, snappy, gzip, uncompressed)")
+  end
+  var clean_parts = []
+  for pcol in partition_by
+    pc = pcol.trim
+    continue if pc.empty?
+    return Error("invalid partition_by column '#{pc}'") if not Metrics.is_safe_ident?(pc)
+    clean_parts = clean_parts.append(pc)
+  end
+
+  (uri, dialect) = Metrics.resolve_asset_db(m, asset, env_name)
+  if dialect == "postgres"
+    return Error("direct parquet export currently supports sqlite:// and duckdb:// relations (asset '#{asset.key}' is postgres)")
+  end
+  tbl = asset.target_table or asset.key
+  relation = Venv.env_view_name(target_venv, tbl, dialect)
+
+  var args = [
+    Executor.duckdb_helper_path(env),
+    "export",
+    "--uri",
+    uri,
+    "--target",
+    relation,
+    "--output",
+    out_path,
+    "--compression",
+    comp
+  ]
+  if not clean_parts.empty?
+    args = args.concat(["--partition-by", clean_parts.join(",")])
+  end
+
+  case Proc.run_proc(cmd, net, env, wrapper, "python3", args, 120)
+    Error(ce): Error(Scrub.redact_secrets("parquet export failed: #{ce}", secrets))
+    Ok(out):
+      if out.status != 0
+        raw_err = if out.stderr.trim.empty?: out.stdout.trim else: out.stderr.trim
+        return Error(Scrub.redact_secrets("parquet export failed: #{raw_err}", secrets))
+      end
+      case Json.parse(out.stdout.trim)
+        Ok(Json.Object(obj)):
+          Ok(
+            Json.Object(
+              obj
+                .set("asset", Json.String(asset.key))
+                .set("virtual_env", Json.String(target_venv))
+            )
+          )
+        Ok(_): Error("expected JSON object from DuckDB export")
+        Error(je): Error("invalid JSON returned by DuckDB export: #{je}")
+      end
+  end
+end
+
+## Zero-copy inspects local, glob, Hive-partitioned, or S3/R2 Parquet schema, stats, and sample rows.
+fn inspect_parquet_path(
+  rf: ReadFiles,
+  cmd: Command,
+  net: Network,
+  env: Env,
+  raw_path: Text,
+  limit: Int
+) : Result(Json, Text)
+  clean_p = raw_path.trim
+  return Error("unsafe or empty parquet path '#{raw_path}'") if not is_safe_lakehouse_path?(clean_p)
+  lim = if limit <= 0
+    10
+  else if limit > 100
+    100
+  else
+    limit
+  end
+  secrets = case Config.load_manifest(rf, manifest_path(env), env)
+    Ok(m): Scrub.collect_env_secrets(env, m.discovered_secret_vars)
+    Error(_): Scrub.collect_env_secrets(env, [])
+  end
+  res = Proc.run_proc(
+    cmd,
+    net,
+    env,
+    [],
+    "python3",
+    [Executor.duckdb_helper_path(env), "inspect-parquet", "--path", clean_p, "--limit", "#{lim}"],
+    60
+  )
+  case res
+    Error(ce): Error(Scrub.redact_secrets("parquet inspect failed: #{ce}", secrets))
+    Ok(out):
+      if out.status != 0
+        raw_err = if out.stderr.trim.empty?: out.stdout.trim else: out.stderr.trim
+        return Error(Scrub.redact_secrets("parquet inspect failed: #{raw_err}", secrets))
+      end
+      case Json.parse(out.stdout.trim)
+        Ok(j): Ok(j)
+        Error(je): Error("invalid JSON returned by DuckDB inspect-parquet: #{je}")
+      end
+  end
 end

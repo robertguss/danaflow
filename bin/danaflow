@@ -57,6 +57,8 @@ Usage:
   danaflow verify [ASSET] [MANIFEST] [--contract KEY] [--venv NAME] [--strict] [--notify] [--export-odcs]
   danaflow ask "<QUESTION>" [MANIFEST] [--venv NAME]
   danaflow triage [MANIFEST] [--run ID] [--asset KEY] [--contract KEY]
+  danaflow export <ASSET> [MANIFEST] [--to PATH_OR_S3] [--partition-by c1,c2] [--compression zstd] [--venv NAME]
+  danaflow parquet <PATH_OR_GLOB_OR_S3> [--limit N]
   danaflow materialize [MANIFEST] [--select a,b] [--from a] [--stale] [--stage] [--label STR] [--partition KEY]
   danaflow backfill [MANIFEST] --asset KEY --partitions k1,k2,...
   danaflow promote <WORLD_ID> [MANIFEST] [--env prod]
@@ -339,7 +341,7 @@ case "$SUB" in
     cd "$RESOLVED_PROJECT_DIR"
     exec "$MO_BIN" run --root "$RESOLVED_PROJECT_DIR" "$DANAFLOW_ROOT/main.mo" "$SUB" "$@" --manifest "$RESOLVED_MANIFEST_FILE"
     ;;
-  plan|doctor|materialize|backfill|promote|rollback|seed-sync|metrics|query|sources|sync|quarantine|contracts|verify|ask|triage|ci-diff)
+  plan|doctor|materialize|backfill|promote|rollback|seed-sync|metrics|query|sources|sync|quarantine|contracts|verify|ask|triage|export|parquet|ci-diff)
     resolve_manifest_and_dir "$@"
     export DANAFLOW_MANIFEST="$RESOLVED_MANIFEST_FILE"
     if [[ "$SUB" != "promote" && "$SUB" != "rollback" && -n "$RESOLVED_ENV" ]]; then
