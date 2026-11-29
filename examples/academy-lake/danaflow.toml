@@ -111,3 +111,18 @@ write_mode = "replace"
 drift_policy = "quarantine"
 schema = { scholarship_id = "text", student_id = "text", term = "text", amount = "float" }
 tags = ["financial-aid"]
+
+[contract.stg_enrollments_sla]
+asset = "stg_enrollments"
+description = "Guarantees synthetic enrollment integrity, FERPA-safe ranges, and 24h refresh SLA"
+owner = "data-eng"
+consumers = ["ir-team", "board-reporting"]
+severity = "block"
+freshness_sla = "24h"
+min_rows = 20
+not_null = ["student_id", "course_id", "gpa", "status"]
+unique = ["student_id,course_id,term"]
+accepted_values = { status = ["completed", "withdrawn", "enrolled"] }
+range = { gpa = "0.0..4.0" }
+schema = { student_id = "text", gpa = "float", status = "text" }
+tags = ["ferpa", "tier-1"]

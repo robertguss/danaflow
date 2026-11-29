@@ -165,9 +165,72 @@ export interface SourcesStudioProps {
 
 export type SourcesStudioPageProps = SourcesStudioProps & SharedProps;
 
+export interface BlastRadiusSummary {
+  asset_key: string;
+  downstream_assets: string[];
+  impacted_metrics: string[];
+  impacted_dashboards: string[];
+  impacted_consumers: string[];
+  privacy_tags: string[];
+  total_impacted_objects: number;
+}
+
+export interface ContractStatusRecord {
+  contract_key: string;
+  asset_key: string;
+  virtual_env: string;
+  status: string;
+  severity: string;
+  freshness_ok: boolean;
+  age_seconds: number | null;
+  freshness_sla_sec: number | null;
+  row_count: number | null;
+  checks_passed: number;
+  checks_failed: number;
+  violations_json: string;
+  blast_radius_json: string;
+  last_verified_at: string;
+  last_run_id: string | null;
+  verified_by: string;
+}
+
+export interface ContractCatalogView {
+  key: string;
+  asset: string;
+  description: string;
+  owner: string;
+  consumers: string[];
+  severity: string;
+  freshness_sla: string | null;
+  freshness_sla_sec: number | null;
+  min_rows: number | null;
+  max_rows: number | null;
+  not_null: string[];
+  unique_keys: string[][];
+  accepted_values_json: string;
+  ranges_json: string;
+  schema_json: string;
+  tags: string[];
+  state: ContractStatusRecord | null;
+  blast_radius: BlastRadiusSummary;
+}
+
+export interface ContractsStudioProps {
+  project_name: string;
+  active_env: string;
+  ledger_verified: boolean;
+  ledger_tip_hash: string;
+  ledger_entries: number;
+  contracts: ContractCatalogView[];
+  virtual_envs: ({ active: boolean; bindings_json: string; created_at: string; created_by: string; env_name: string; key: string; promoted_from: string | null; version: number; world_id: string | null })[];
+}
+
+export type ContractsStudioPageProps = ContractsStudioProps & SharedProps;
+
 export interface ArvoPagePropsMap {
   AssetDetail: AssetDetailPageProps;
   AssetGraph: AssetGraphPageProps;
+  ContractsStudio: ContractsStudioPageProps;
   GovernanceAudit: GovernanceAuditPageProps;
   Login: LoginPageProps;
   MetricsStudio: MetricsStudioPageProps;

@@ -15,6 +15,7 @@ github_actions_workflow_yaml,
 run_ci_diff
 
 use Command
+use Engine.Contracts
 use Engine.Diff
 use Engine.Metrics
 use Engine.Proc
@@ -76,6 +77,7 @@ struct CiDiffReport
   selected_assets: List(Text)
   asset_diffs: List(Diff.AssetDiffSummary)
   metric_diffs: List(MetricDiffItem)
+  contract_results: List(Contracts.ContractEvalReport)
   breaking_changes: List(Text)
   warnings: List(Text)
   failed_steps: List(Text)
@@ -338,6 +340,26 @@ fn render_markdown(r: CiDiffReport) : Text
     end
   end
 
+  if not r.contract_results.empty?
+    lines = lines.concat([
+      "",
+      "#### Data Contract Verifications (#{r.contract_results.size})",
+      "",
+      "| Contract | Asset | Status | Passed | Failed | Blast Radius | Details |",
+      "| --- | --- | --- | ---: | ---: | ---: | --- |"
+    ])
+    for cr in r.contract_results
+      det = if cr.violations.empty?
+        "all checks passed"
+      else
+        cr.violations.map(fn(v) v.message end).join("; ")
+      end
+      lines = lines.append(
+        "| `#{cr.contract_key}` | `#{cr.asset_key}` | **#{cr.status.ascii_uppercase}** | #{cr.checks_passed} | #{cr.checks_failed} | #{cr.blast_radius.total_impacted_objects} obj | #{det} |"
+      )
+    end
+  end
+
   lines.join("\n")
 end
 
@@ -430,6 +452,7 @@ fn make_empty_report(
     selected_assets: [],
     asset_diffs: [],
     metric_diffs: [],
+    contract_results: [],
     breaking_changes: [],
     warnings: [],
     failed_steps: [],
@@ -440,6 +463,11 @@ fn make_empty_report(
     github_comment: None,
     markdown: ""
   )
+  finalize_report(draft, None)
+end
+
+fn finalize_report(draft: CiDiffReport, gh: Option(GithubCommentReceipt)) : CiDiffReport
+  md = render_markdown(draft)
   CiDiffReport(
     project_name: draft.project_name,
     base_env: draft.base_env,
@@ -452,6 +480,7 @@ fn make_empty_report(
     selected_assets: draft.selected_assets,
     asset_diffs: draft.asset_diffs,
     metric_diffs: draft.metric_diffs,
+    contract_results: draft.contract_results,
     breaking_changes: draft.breaking_changes,
     warnings: draft.warnings,
     failed_steps: draft.failed_steps,
@@ -459,8 +488,8 @@ fn make_empty_report(
     ledger_verified: draft.ledger_verified,
     ledger_tip_hash: draft.ledger_tip_hash,
     ledger_entries: draft.ledger_entries,
-    github_comment: draft.github_comment,
-    markdown: render_markdown(draft)
+    github_comment: gh,
+    markdown: md
   )
 end
 
@@ -580,30 +609,7 @@ fn run_ci_diff(
     end
     noop = make_empty_report(m.project.name, base_env, head_env, changed_files, tip, cnt, ver)
     gh_res = try post_github_pr_comment(files, cmd, net, env, opts, head_env, noop.markdown, secrets)
-    return Ok(
-      CiDiffReport(
-        project_name: noop.project_name,
-        base_env: noop.base_env,
-        head_env: noop.head_env,
-        run_id: noop.run_id,
-        world_id: noop.world_id,
-        status: noop.status,
-        exit_code: noop.exit_code,
-        changed_files: noop.changed_files,
-        selected_assets: noop.selected_assets,
-        asset_diffs: noop.asset_diffs,
-        metric_diffs: noop.metric_diffs,
-        breaking_changes: noop.breaking_changes,
-        warnings: noop.warnings,
-        failed_steps: noop.failed_steps,
-        quarantine_total: noop.quarantine_total,
-        ledger_verified: noop.ledger_verified,
-        ledger_tip_hash: noop.ledger_tip_hash,
-        ledger_entries: noop.ledger_entries,
-        github_comment: gh_res,
-        markdown: noop.markdown
-      )
-    )
+    return Ok(finalize_report(noop, gh_res))
   end
 
   pipe_res = Runner.run_pipeline_in_venv(
@@ -637,30 +643,7 @@ fn run_ci_diff(
       end
       noop = make_empty_report(m.project.name, base_env, head_env, changed_files, tip, cnt, ver)
       gh_res = try post_github_pr_comment(files, cmd, net, env, opts, head_env, noop.markdown, secrets)
-      return Ok(
-        CiDiffReport(
-          project_name: noop.project_name,
-          base_env: noop.base_env,
-          head_env: noop.head_env,
-          run_id: noop.run_id,
-          world_id: noop.world_id,
-          status: noop.status,
-          exit_code: noop.exit_code,
-          changed_files: noop.changed_files,
-          selected_assets: noop.selected_assets,
-          asset_diffs: noop.asset_diffs,
-          metric_diffs: noop.metric_diffs,
-          breaking_changes: noop.breaking_changes,
-          warnings: noop.warnings,
-          failed_steps: noop.failed_steps,
-          quarantine_total: noop.quarantine_total,
-          ledger_verified: noop.ledger_verified,
-          ledger_tip_hash: noop.ledger_tip_hash,
-          ledger_entries: noop.ledger_entries,
-          github_comment: gh_res,
-          markdown: noop.markdown
-        )
-      )
+      return Ok(finalize_report(noop, gh_res))
     Error(msg): return Error(msg)
   end
 
@@ -865,6 +848,46 @@ fn run_ci_diff(
     mdiffs = mdiffs.append(item)
   end
 
+  # Evaluate data contracts targeting impacted assets inside isolated `head_env`
+  var contract_results = []
+  for ct in m.contracts
+    if selected_set.has?(ct.asset)
+      case Contracts.verify_contracts(
+        files,
+        cmd,
+        net,
+        clock,
+        env,
+        m,
+        None,
+        Some(ct.key),
+        Some(head_env),
+        false,
+        false,
+        false,
+        opts.fail_on_breaking,
+        principal
+      )
+        Ok(cs):
+          for cr in cs.contracts
+            contract_results = contract_results.append(cr)
+            if cr.status == "breached"
+              vmsgs = cr.violations.map(fn(v) v.message end).take(3).join("; ")
+              breaking = breaking.append(
+                "Data contract breach on '#{cr.contract_key}' (#{cr.asset_key}): #{vmsgs}"
+              )
+            else if cr.status == "warn"
+              vmsgs = cr.violations.map(fn(v) v.message end).take(3).join("; ")
+              warns = warns.append(
+                "Contract warning on '#{cr.contract_key}' (#{cr.asset_key}): #{vmsgs}"
+              )
+            end
+          end
+        Error(ce): warns = warns.append("Contract evaluation error on '#{ct.key}': #{ce}")
+      end
+    end
+  end
+
   (status, exit_code) = if not failed_steps.empty? or (opts.fail_on_breaking and not breaking.empty?)
     ("fail", 1)
   else if not breaking.empty? or not warns.empty?
@@ -900,6 +923,7 @@ fn run_ci_diff(
     selected_assets: selected_assets,
     asset_diffs: live_run.diffs,
     metric_diffs: mdiffs,
+    contract_results: contract_results,
     breaking_changes: breaking,
     warnings: warns,
     failed_steps: failed_steps,
@@ -913,30 +937,7 @@ fn run_ci_diff(
   md = render_markdown(draft)
   gh_receipt = try post_github_pr_comment(files, cmd, net, env, opts, head_env, md, secrets)
 
-  Ok(
-    CiDiffReport(
-      project_name: draft.project_name,
-      base_env: draft.base_env,
-      head_env: draft.head_env,
-      run_id: draft.run_id,
-      world_id: draft.world_id,
-      status: draft.status,
-      exit_code: draft.exit_code,
-      changed_files: draft.changed_files,
-      selected_assets: draft.selected_assets,
-      asset_diffs: draft.asset_diffs,
-      metric_diffs: draft.metric_diffs,
-      breaking_changes: draft.breaking_changes,
-      warnings: draft.warnings,
-      failed_steps: draft.failed_steps,
-      quarantine_total: draft.quarantine_total,
-      ledger_verified: draft.ledger_verified,
-      ledger_tip_hash: draft.ledger_tip_hash,
-      ledger_entries: draft.ledger_entries,
-      github_comment: gh_receipt,
-      markdown: md
-    )
-  )
+  Ok(finalize_report(draft, gh_receipt))
 end
 
 test "CiDiff matches changed files, renders Markdown with ledger proof & FERPA regression, and refuses head==base"
@@ -1053,6 +1054,7 @@ test "CiDiff matches changed files, renders Markdown with ledger proof & FERPA r
         note: "suppressed below k-anonymity floor"
       )
     ],
+    contract_results: [],
     breaking_changes: ["Breaking schema removal on asset 'stg_enrollments'"],
     warnings: [],
     failed_steps: [],

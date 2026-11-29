@@ -8,6 +8,7 @@ use Arvo.WebTest
 use Auth.Guard
 use Command
 use Engine.CiDiff
+use Engine.Contracts
 use Engine.Dag
 use Engine.Executor
 use Engine.Ingest
@@ -43,6 +44,7 @@ api
   get "/schedules" Routes.show_schedules_sensors
   get "/metrics" Routes.show_metrics_studio
   get "/sources" Routes.show_sources_studio
+  get "/contracts" Routes.show_contracts_studio
   get "/governance" Routes.show_governance_audit
 
   scope "/api"
@@ -75,6 +77,9 @@ api
     post "/sources/:key/sync" Routes.api_sync_source
     post "/sources/:key/reset-watermark" Routes.api_reset_source_watermark
     get "/sources/:key/quarantine" Routes.api_source_quarantine
+    get "/contracts" Routes.api_list_contracts
+    post "/contracts/verify" Routes.api_verify_contracts
+    get "/contracts/blast-radius/:asset" Routes.api_blast_radius
     post "/ci-diff" Routes.api_ci_diff
     post "/governance/verify-ledger" Routes.api_verify_ledger
     post "/reload" Routes.api_reload_manifest
@@ -752,6 +757,116 @@ fn main(
     return c
   end
 
+  if sub == "contracts"
+    e = eff_env(env, raw)
+    mp = manifest_for_cli(e, raw)
+    c = case Config.load_manifest(files.read_only, mp, e)
+      Error(ce):
+        console.error(Config.config_err_text(ce))
+        1
+      Ok(m):
+        a_opt = case flag_val(raw, "--asset")
+          Some(s) if not s.trim.empty?: Some(s.trim)
+          Some(_) | None: None
+        end
+        c_opt = case flag_val(raw, "--contract")
+          Some(s) if not s.trim.empty?: Some(s.trim)
+          Some(_) | None: None
+        end
+        if raw.contains?("--export-odcs")
+          console.print(Contracts.render_odcs_yaml(m, a_opt, c_opt))
+        else
+          cat = Contracts.build_contract_catalog(files.read_only, db_path(e), m).filter(
+            fn(item)
+              ok_a = case a_opt
+                Some(ak): item.asset == ak
+                None: true
+              end
+              ok_c = case c_opt
+                Some(ck): item.key == ck
+                None: true
+              end
+              ok_a and ok_c
+            end
+          )
+          console.print(
+            Json.Object({
+              "project": Json.String(m.project.name),
+              "contracts": cat.to_json
+            }).pretty
+          )
+        end
+        0
+    end
+    return c
+  end
+
+  if sub == "verify"
+    e = eff_env(env, raw)
+    mp = manifest_for_cli(e, raw)
+    var a_opt = case flag_val(raw, "--asset")
+      Some(s) if not s.trim.empty?: Some(s.trim)
+      Some(_) | None: None
+    end
+    var v_idx = 1
+    while v_idx < raw.size
+      tok = (raw.get(v_idx) or "").trim
+      if ["--manifest", "--env", "--asset", "--contract", "--venv"].contains?(tok)
+        v_idx += 2
+      else if tok.starts_with?("-") or tok.ends_with?(".toml")
+        v_idx += 1
+      else
+        if a_opt is None and not tok.empty?
+          a_opt = Some(tok)
+        end
+        v_idx += 1
+      end
+    end
+    c_opt = case flag_val(raw, "--contract")
+      Some(s) if not s.trim.empty?: Some(s.trim)
+      Some(_) | None: None
+    end
+    venv_opt = case flag_val(raw, "--venv")
+      Some(s) if not s.trim.empty?: Some(s.trim)
+      Some(_) | None: None
+    end
+    c = case Config.load_manifest(files.read_only, mp, e)
+      Error(ce):
+        console.error(Config.config_err_text(ce))
+        1
+      Ok(m):
+        if raw.contains?("--export-odcs")
+          console.print(Contracts.render_odcs_yaml(m, a_opt, c_opt))
+          0
+        else
+          case Contracts.verify_contracts(
+            files,
+            cmd,
+            net,
+            clock,
+            e,
+            m,
+            a_opt,
+            c_opt,
+            venv_opt,
+            true,
+            true,
+            raw.contains?("--notify"),
+            raw.contains?("--strict"),
+            "cli:verify"
+          )
+            Error(ve):
+              console.error("verify failed: #{ve}")
+              1
+            Ok(rep):
+              console.print(rep.to_json.pretty)
+              rep.exit_code
+          end
+        end
+    end
+    return c
+  end
+
   if sub == "ci-diff"
     e = eff_env(env, raw)
     pr_opt = case flag_val(raw, "--github-pr")
@@ -851,6 +966,7 @@ test "DanaFlow contracts, Inertia pages, background wave worker, Stage World pro
   assert ct_txt.contains?("\"component\":\"GovernanceAudit\"")
   assert ct_txt.contains?("\"component\":\"MetricsStudio\"")
   assert ct_txt.contains?("\"component\":\"SourcesStudio\"")
+  assert ct_txt.contains?("\"component\":\"ContractsStudio\"")
   assert ct_txt.contains?("\"component\":\"Login\"")
 
   manifest_json = "{\"src/main.tsx\":{\"file\":\"static/app-1.js\",\"css\":[\"static/app-1.css\"],\"isEntry\":true}}"
@@ -1037,15 +1153,15 @@ test "DanaFlow contracts, Inertia pages, background wave worker, Stage World pro
   assert dash_list.status == 200
   assert (must_json_ok(dash_list).list_at("dashboards") or []).size == 1
 
-  # 5. MCP Protocol (25 tools + 6 resources + doctor & metrics tool calls)
+  # 5. MCP Protocol (28 tools + 7 resources + doctor, metrics & contracts tool calls)
   init_res = app.send(Api.post("/mcp").with_json(mcp_rpc(1, "initialize", Json.Object({}))))
   assert init_res.status == 200
   tools_res = app.send(Api.post("/mcp").with_json(mcp_rpc(2, "tools/list", Json.Object({}))))
   assert tools_res.status == 200
-  assert (must_json_ok(tools_res).list_at("result.tools") or []).size == 25
+  assert (must_json_ok(tools_res).list_at("result.tools") or []).size == 28
 
   res_res = app.send(Api.post("/mcp").with_json(mcp_rpc(3, "resources/list", Json.Object({}))))
-  assert (must_json_ok(res_res).list_at("result.resources") or []).size == 6
+  assert (must_json_ok(res_res).list_at("result.resources") or []).size == 7
 
   lm_res = app.send(Api.post("/mcp").with_json(mcp_call(41, "danaflow_list_metrics", Json.Object({}))))
   assert lm_res.status == 200
@@ -1236,4 +1352,92 @@ test "DanaFlow contracts, Inertia pages, background wave worker, Stage World pro
     )
   )
   assert bad_ci.status == 400
+
+  # 9. Contracts Studio, ODCS export, Blast Radius, and MCP contracts tools/resources
+  toml_contracts = """
+    [project]
+    name = "contracts-test"
+
+    [asset.raw_orders]
+    cmd = "echo ok"
+
+    [asset.stg_orders]
+    sql = "sql/stg_orders.sql"
+    deps = ["raw_orders"]
+
+    [asset.mart_rev]
+    sql = "sql/mart_rev.sql"
+    deps = ["stg_orders"]
+
+    [metric.rev_total]
+    asset = "mart_rev"
+    measure = "sum"
+    column = "amount"
+    format = "currency"
+
+    [contract.stg_orders_sla]
+    asset = "stg_orders"
+    consumers = ["revops"]
+    freshness_sla = "6h"
+    min_rows = 10
+    not_null = ["order_id"]
+    unique = ["order_id"]
+    range = { amount = "0.0..10000.0" }
+    """
+  f_ct = Files.in_memory({
+    "danaflow.toml": toml_contracts,
+    "sql/stg_orders.sql": "SELECT 'o1' AS order_id, 10.0 AS amount;",
+    "sql/mart_rev.sql": "SELECT amount FROM stg_orders;",
+    ".danaflow/public/manifest.json": manifest_json
+  })
+  app_ct = ApiTest.start(Main, f_ct, cmd_empty, clk0, Env.of({}), rng0)
+
+  ct_page = app_ct.send(Api.get("/contracts").with_header("X-Inertia", "true"))
+  assert ct_page.status == 200
+  assert must_page_ok(ct_page).component == "ContractsStudio"
+
+  ct_api = app_ct.send(Api.get("/api/contracts"))
+  assert ct_api.status == 200
+  assert (must_json_ok(ct_api).list_at("contracts") or []).size == 1
+
+  odcs_api = app_ct.send(Api.get("/api/contracts?format=odcs"))
+  assert odcs_api.status == 200
+  assert odcs_api.text.contains?("apiVersion: v3.0.0")
+
+  br_api = app_ct.send(Api.get("/api/contracts/blast-radius/stg_orders"))
+  assert br_api.status == 200
+  assert (must_json_ok(br_api).list_at("downstream_assets") or []) == [Json.String("mart_rev")]
+  assert (must_json_ok(br_api).list_at("impacted_metrics") or []) == [Json.String("rev_total")]
+
+  mcp_lc = app_ct.send(Api.post("/mcp").with_json(mcp_call(61, "danaflow_list_contracts", Json.Object({}))))
+  assert mcp_lc.status == 200
+  assert (must_json_ok(mcp_lc).list_at("result.structuredContent.contracts") or []).size == 1
+
+  mcp_br = app_ct.send(
+    Api.post("/mcp").with_json(
+      mcp_call(62, "danaflow_blast_radius", Json.Object({"asset_key": Json.String("stg_orders")}))
+    )
+  )
+  assert mcp_br.status == 200
+  assert must_json_ok(mcp_br).int_at("result.structuredContent.total_impacted_objects") == Some(2)
+
+  mcp_rc = app_ct.send(
+    Api.post("/mcp").with_json(
+      mcp_rpc(63, "resources/read", Json.Object({"uri": Json.String("danaflow://contracts")}))
+    )
+  )
+  assert mcp_rc.status == 200
+
+  c_ct = Console.fake()
+  assert main(
+    Args.of(["contracts", "--export-odcs"]),
+    f_ct,
+    cmd_empty,
+    net_empty,
+    clk0,
+    rng0,
+    Env.of({}),
+    c_ct
+  ) == 0
+  assert (c_ct.printed.first or "").contains?("apiVersion: v3.0.0")
 end

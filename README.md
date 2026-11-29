@@ -9,7 +9,7 @@
 - **Native Keel Telemetry & Drift Gates:** Captures structured PSI scores (`drift_psi_txt`) and blocking/advisory verdicts directly from `driftkeel`, `auditkeel`, and `evalkeel` JSON outputs alongside 14-run rolling-median anomaly detection.
 - **Column-Level & `[pii]`/`[ferpa]` Privacy Lineage + DanaBook Loop:** Combines `dana explain` sensitivity provenance with `sqlkeel lineage` column blast-radius graphs and 1-click **Open in DanaBook** (`DANAFLOW` -> `DANABOOK_URL/explorer?...`) deep-links.
 - **Zero-Ops Single Control Plane → Laptop to Render:** Runs locally via `bin/danaflow dev` (zero login friction, `fnox exec --` secrets) and deploys cleanly to Render with Persistent Disk, `Arvo.Auth`, crash-safe recovery, webhook/Slack alerts, and SHA-256 hash-chained `_modb_audit` Run Proof Receipts.
-- **AI-Native Operations (`POST /mcp` + `bin/danaflow mcp`):** 25 MCP tools & 6 resources for incident triage, safe speculative dry-runs, governed BI queries, ingestion drift quarantine, PR impact diffs, and approval proposals.
+- **AI-Native Operations (`POST /mcp` + `bin/danaflow mcp`):** 28 MCP tools & 7 resources for incident triage, safe speculative dry-runs, governed BI queries, ingestion drift quarantine, data contract/SLA verification, PR impact diffs, and approval proposals.
 
 ## Quickstart
 
@@ -104,4 +104,30 @@ Execute PR changes inside an isolated named Virtual Data Environment (`pr_<N>`) 
 - **Isolated PR Virtual Envs:** Executes impacted assets and downstream dependents (`key+`) in `pr_<N>` (`pr_42__<tbl>` on SQLite, `pr_42.<tbl>` on PostgreSQL) without touching `prod`.
 - **Breaking Schema & FERPA Regression Gates:** Flags removed columns (`breaking_changes`), fanout warnings, quarantined drift rows, and governed metric k-anonymity regressions (e.g., `base_suppressed_groups -> head_suppressed_groups` under `min_group_size`) alongside base-vs-head KPI deltas and a cryptographic MoDB `_modb_audit` ledger proof hash.
 - **Idempotent GitHub PR Comments (`bin/danaflow-github.py`):** Uses `GITHUB_TOKEN`/`GH_TOKEN` from the environment and embeds `<!-- danaflow-ci-diff:<marker> -->` so repeated PR pushes update the existing comment via `PATCH` instead of spamming PR threads.
-- **Control Plane UI + API + MCP:** Trigger diffs and preview PR Markdown interactively in **Runs & Stages (`GET /runs`)**, via `POST /api/ci-diff`, or through the MCP tool `danaflow_ci_diff` (25 tools, 6 resources total).
+- **Control Plane UI + API + MCP:** Trigger diffs and preview PR Markdown interactively in **Runs & Stages (`GET /runs`)**, via `POST /api/ci-diff`, or through the MCP tool `danaflow_ci_diff`.
+
+## Declarative Data Contracts, Freshness SLAs & Blast-Radius Triage (`danaflow verify`)
+
+Declare machine-enforced contracts directly in `danaflow.toml` with `[contract.*]` blocks covering schema column types, row-count bounds, `not_null`, composite `unique`, `accepted_values`, numeric `range`, and `freshness_sla` durations:
+
+```toml
+[contract.stg_enrollments_sla]
+asset = "stg_enrollments"
+owner = "data-eng"
+consumers = ["ir-team", "board-reporting"]
+severity = "block"
+freshness_sla = "24h"
+min_rows = 20
+not_null = ["student_id", "course_id", "gpa", "status"]
+unique = ["student_id,course_id,term"]
+accepted_values = { status = ["completed", "withdrawn", "enrolled"] }
+range = { gpa = "0.0..4.0" }
+schema = { student_id = "text", gpa = "float", status = "text" }
+```
+
+- **CLI & ODCS v3.0.0 Export:**
+  - `danaflow verify [ASSET] [MANIFEST] [--contract KEY] [--venv NAME] [--strict] [--notify]` — evaluates rules against SQLite or PostgreSQL Virtual Environments, records ledger-audited contract state in MoDB, and optionally dispatches Slack/webhook breach alerts.
+  - `danaflow contracts [MANIFEST] [--export-odcs] [--asset KEY] [--contract KEY]` — lists contracts + downstream blast radius or exports Open Data Contract Standard (`apiVersion: v3.0.0`) YAML.
+- **Downstream Blast Radius & CI Gating:** Computes affected downstream assets, governed metrics, saved dashboard cards, consumers, and privacy tags on every evaluation, and gates `danaflow ci-diff` automatically when a PR breaches an asset contract.
+- **Background SLA Sweep & UI (`GET /contracts`):** Periodic scheduler ticks monitor `freshness_sla` transitions without alert spam; the **Contracts & SLAs** page offers 1-click **Verify Now**, ODCS YAML export, violation drill-down, and 1-click Virtual Env **Rollback**.
+- **MCP 2025-03-26 (28 tools, 7 resources):** Adds `danaflow_list_contracts`, `danaflow_verify_contracts`, `danaflow_blast_radius`, and resource `danaflow://contracts`.

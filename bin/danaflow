@@ -53,6 +53,8 @@ Usage:
   danaflow quarantine <SOURCE> [MANIFEST] [--limit N]
   danaflow metrics [MANIFEST]
   danaflow query <METRIC> [MANIFEST] [--by d1,d2] [--where col=val] [--limit N] [--venv NAME]
+  danaflow contracts [MANIFEST] [--export-odcs] [--asset KEY] [--contract KEY]
+  danaflow verify [ASSET] [MANIFEST] [--contract KEY] [--venv NAME] [--strict] [--notify] [--export-odcs]
   danaflow materialize [MANIFEST] [--select a,b] [--from a] [--stale] [--stage] [--label STR] [--partition KEY]
   danaflow backfill [MANIFEST] --asset KEY --partitions k1,k2,...
   danaflow promote <WORLD_ID> [MANIFEST] [--env prod]
@@ -335,7 +337,7 @@ case "$SUB" in
     cd "$RESOLVED_PROJECT_DIR"
     exec "$MO_BIN" run --root "$RESOLVED_PROJECT_DIR" "$DANAFLOW_ROOT/main.mo" "$SUB" "$@" --manifest "$RESOLVED_MANIFEST_FILE"
     ;;
-  plan|doctor|materialize|backfill|promote|rollback|seed-sync|metrics|query|sources|sync|quarantine|ci-diff)
+  plan|doctor|materialize|backfill|promote|rollback|seed-sync|metrics|query|sources|sync|quarantine|contracts|verify|ci-diff)
     resolve_manifest_and_dir "$@"
     export DANAFLOW_MANIFEST="$RESOLVED_MANIFEST_FILE"
     if [[ "$SUB" != "promote" && "$SUB" != "rollback" && -n "$RESOLVED_ENV" ]]; then

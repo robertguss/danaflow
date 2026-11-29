@@ -1,5 +1,5 @@
 ## Streamable HTTP MCP (2025-03-26) control-plane server built on `Arvo.Mcp`.
-## Exposes 25 inspection/planning/ingestion/metrics/ci-diff/stage/execution tools and 6 resources with live SSE sync.
+## Exposes 28 inspection/planning/ingestion/metrics/contracts/ci-diff/stage/execution tools and 7 resources with live SSE sync.
 module Mcp.Server
 expose server_info,
 tool_defs,
@@ -12,6 +12,7 @@ use Arvo.Mcp
 use Auth.Guard
 use Command
 use Engine.CiDiff
+use Engine.Contracts
 use Engine.Dag
 use Engine.Executor
 use Engine.Ingest
@@ -322,11 +323,47 @@ fn tool_defs() : List(Mcp.ToolDef)
         []
       ),
       read_only?: false
+    ),
+    Mcp.ToolDef(
+      name: "danaflow_list_contracts",
+      description: "List declared [contract.*] data contracts, SLA thresholds, latest MoDB verification statuses, and downstream blast radii.",
+      input_schema: Mcp.object_schema(
+        {
+          "asset_key": str_prop("Optional asset key filter")
+        },
+        []
+      ),
+      read_only?: true
+    ),
+    Mcp.ToolDef(
+      name: "danaflow_verify_contracts",
+      description: "Verify declarative [contract.*] schema, not_null, unique, accepted_values, numeric range, and freshness SLA rules against a Virtual Environment.",
+      input_schema: Mcp.object_schema(
+        {
+          "asset_key": str_prop("Optional asset key filter"),
+          "contract_key": str_prop("Optional contract key filter"),
+          "virtual_env": str_prop("Optional Virtual Env override (default active env e.g. prod)"),
+          "strict": bool_prop("Treat warning-severity violations as exit_code=1")
+        },
+        []
+      ),
+      read_only?: false
+    ),
+    Mcp.ToolDef(
+      name: "danaflow_blast_radius",
+      description: "Compute full downstream blast radius for an asset: downstream assets, governed metrics, saved dashboards, consumer teams, and privacy tags.",
+      input_schema: Mcp.object_schema(
+        {
+          "asset_key": str_prop("Source/model asset key to trace downstream impact for")
+        },
+        ["asset_key"]
+      ),
+      read_only?: true
     )
   ]
 end
 
-## Exactly 6 MCP resources exposed by `resources/list`.
+## Exactly 7 MCP resources exposed by `resources/list`.
 fn resource_defs() : List(Mcp.ResourceDef)
   [
     Mcp.ResourceDef(
@@ -363,6 +400,12 @@ fn resource_defs() : List(Mcp.ResourceDef)
       uri: "danaflow://sources",
       name: "Declarative Ingestion Sources & Drift State",
       description: "Configured [source.*] connectors, write modes, drift policies, and MoDB watermarks",
+      mime_type: "application/json"
+    ),
+    Mcp.ResourceDef(
+      uri: "danaflow://contracts",
+      name: "Declarative Data Contracts & SLA Scorecard",
+      description: "Configured [contract.*] rules, freshness SLAs, persisted verification states, and blast radii",
       mime_type: "application/json"
     )
   ]
@@ -507,6 +550,20 @@ fn handle_read_resource(
         Json.Object({
           "project": Json.String(m.project.name),
           "sources": Json.Array(items)
+        }).pretty
+      Error(ce): Json.Object({"error": Json.String(Config.config_err_text(ce))}).pretty
+    end
+    Mcp.resource_response(
+      rpc_id,
+      [Mcp.ResourceContent(uri: uri, mime_type: "application/json", text: out_txt)]
+    )
+  else if uri == "danaflow://contracts"
+    out_txt = case Config.load_manifest(rf, Runner.manifest_path(env), env)
+      Ok(m):
+        catalog = Contracts.build_contract_catalog(rf, db_path(env), m)
+        Json.Object({
+          "project": Json.String(m.project.name),
+          "contracts": catalog.to_json
         }).pretty
       Error(ce): Json.Object({"error": Json.String(Config.config_err_text(ce))}).pretty
     end
@@ -1092,6 +1149,76 @@ fn handle_mcp(
             )
             publish_live(resp, "mcp.ci_diff")
         end
+      else if name == "danaflow_list_contracts"
+        case Config.load_manifest(rf, Runner.manifest_path(env), env)
+          Error(ce): Mcp.tool_error(rpc_id, Config.config_err_text(ce))
+          Ok(m):
+            ak_filt = (args.text_at("asset_key") or "").trim
+            cat = Contracts.build_contract_catalog(rf, dbp, m).filter(
+              fn(c) ak_filt.empty? or c.asset == ak_filt end
+            )
+            Mcp.tool_ok(
+              rpc_id,
+              "#{cat.size} data contract(s) declared.",
+              Some(Json.Object({"project": Json.String(m.project.name), "contracts": cat.to_json}))
+            )
+        end
+      else if name == "danaflow_verify_contracts"
+        m = case Config.load_manifest(rf, Runner.manifest_path(env), env)
+          Ok(man): man
+          Error(ce): return Mcp.tool_error(rpc_id, Config.config_err_text(ce))
+        end
+        case Contracts.verify_contracts(
+          files,
+          cmd,
+          net,
+          clock,
+          env,
+          m,
+          args.text_at("asset_key"),
+          args.text_at("contract_key"),
+          args.text_at("virtual_env"),
+          true,
+          true,
+          false,
+          args.bool_at("strict") or false,
+          "mcp"
+        )
+          Error(e): Mcp.tool_error(rpc_id, e)
+          Ok(rep):
+            resp = Mcp.tool_ok(
+              rpc_id,
+              "Contracts [#{rep.virtual_env}]: #{rep.passed}/#{rep.total} passing, #{rep.breached} breached, #{rep.stale} stale, #{rep.warned} warned.",
+              Some(rep.to_json)
+            )
+            publish_live(resp, "mcp.contracts_verified")
+        end
+      else if name == "danaflow_blast_radius"
+        ak = case req_text(args, "asset_key")
+          Ok(v): v
+          Error(e): return Mcp.tool_error(rpc_id, e)
+        end
+        m = case Config.load_manifest(rf, Runner.manifest_path(env), env)
+          Ok(man): man
+          Error(ce): return Mcp.tool_error(rpc_id, Config.config_err_text(ce))
+        end
+        if not m.assets.any?(fn(a) a.key == ak end)
+          return Mcp.tool_error(rpc_id, "asset '#{ak}' not found")
+        end
+        dashes = if rf.exists?(dbp)
+          case ControlPlane.list_dashboards(rf, dbp)
+            Ok(ds): ds
+            Error(_): []
+          end
+        else
+          []
+        end
+        blast = Contracts.compute_blast_radius(m, ak, dashes)
+        Mcp.tool_ok(
+          rpc_id,
+          "Blast radius for '#{ak}': #{blast.downstream_assets.size} downstream asset(s), #{blast.impacted_metrics.size} metric(s), #{blast.impacted_dashboards.size} dashboard(s), consumers=[#{blast.impacted_consumers.join(", ")}].",
+          Some(blast.to_json)
+        )
       else
         Mcp.tool_error(rpc_id, "unknown tool '#{name}'")
       end

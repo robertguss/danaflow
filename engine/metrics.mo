@@ -8,6 +8,9 @@ MetricQueryResult(..),
 is_safe_ident?,
 policy_min_group_size,
 effective_min_group_size,
+sqlite_path_from_uri,
+resolve_asset_db,
+run_sql_json_rows,
 compile_metric_query,
 execute_metric_query
 

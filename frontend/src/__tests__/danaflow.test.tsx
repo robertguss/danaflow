@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ReactNode } from "react";
 import AssetDetail from "../pages/AssetDetail";
 import AssetGraph from "../pages/AssetGraph";
+import ContractsStudio from "../pages/ContractsStudio";
 import GovernanceAudit from "../pages/GovernanceAudit";
 import Login from "../pages/Login";
 import MetricsStudio from "../pages/MetricsStudio";
@@ -12,6 +13,7 @@ import SourcesStudio from "../pages/SourcesStudio";
 import type {
   AssetDetailPageProps,
   AssetGraphPageProps,
+  ContractsStudioPageProps,
   GovernanceAuditPageProps,
   LoginPageProps,
   MetricsStudioPageProps,
@@ -688,5 +690,160 @@ describe("DanaFlow Inertia pages", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Show Markdown Preview" }));
     expect(screen.getByTestId("ci-diff-markdown").textContent).toContain("## DanaFlow PR Impact");
+  });
+
+  it("renders ContractsStudio, verifies breach with blast radius, exports ODCS YAML, and rolls back", async () => {
+    const fetchMock = vi.fn(async (url: string) => {
+      if (url === "/api/contracts/verify") {
+        return {
+          ok: true,
+          json: async () => ({
+            project_name: "academy-lake",
+            virtual_env: "prod",
+            total: 1,
+            passed: 0,
+            warned: 0,
+            stale: 0,
+            breached: 1,
+            exit_code: 1,
+            ledger_verified: true,
+            ledger_tip_hash: "blake3_contracts_1234",
+            ledger_entries: 22,
+            contracts: [
+              {
+                contract_key: "stg_enrollments_sla",
+                asset_key: "stg_enrollments",
+                status: "breached",
+                freshness_ok: true,
+                age_seconds: 120,
+                freshness_sla_sec: 86400,
+                row_count: 28,
+                checks_passed: 5,
+                checks_failed: 1,
+                violations: [
+                  {
+                    rule: "range",
+                    target: "gpa",
+                    severity: "block",
+                    failed_rows: 3,
+                    message: "Column 'gpa' has 3 row(s) outside range 0.0..4.0",
+                  },
+                ],
+                blast_radius: {
+                  asset_key: "stg_enrollments",
+                  downstream_assets: ["retention_cohorts", "board_kpis"],
+                  impacted_metrics: ["avg_gpa"],
+                  impacted_dashboards: ["Dean GPA Card (avg_gpa)"],
+                  impacted_consumers: ["ir-team", "board-reporting"],
+                  privacy_tags: ["ferpa", "tier-1"],
+                  total_impacted_objects: 4,
+                },
+                last_verified_at: "2026-11-29T02:00:00Z",
+                last_run_id: "run_000001",
+              },
+            ],
+          }),
+        };
+      }
+      if (url === "/api/contracts?format=odcs") {
+        return {
+          ok: true,
+          text: async () => "apiVersion: v3.0.0\nkind: DataContract\nid: \"stg_enrollments_sla\"\n",
+        };
+      }
+      return {
+        ok: true,
+        json: async () => ({ ok: true }),
+      };
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const props: ContractsStudioPageProps = {
+      ...sharedBase,
+      active_env: "prod",
+      ledger_verified: true,
+      ledger_tip_hash: "blake3_contracts_1234",
+      ledger_entries: 20,
+      virtual_envs: [
+        {
+          active: true,
+          bindings_json: "[]",
+          created_at: "2026-11-29T01:55:00Z",
+          created_by: "local@danaflow.dev",
+          env_name: "prod",
+          key: "prod::000002",
+          promoted_from: "stage",
+          version: 2,
+          world_id: "w_2",
+        },
+        {
+          active: false,
+          bindings_json: "[]",
+          created_at: "2026-11-29T01:50:00Z",
+          created_by: "local@danaflow.dev",
+          env_name: "prod",
+          key: "prod::000001",
+          promoted_from: null,
+          version: 1,
+          world_id: null,
+        },
+      ],
+      contracts: [
+        {
+          key: "stg_enrollments_sla",
+          asset: "stg_enrollments",
+          description: "Synthetic enrollment contract",
+          owner: "data-eng",
+          consumers: ["ir-team", "board-reporting"],
+          severity: "block",
+          freshness_sla: "24h",
+          freshness_sla_sec: 86400,
+          min_rows: 20,
+          max_rows: null,
+          not_null: ["student_id", "gpa"],
+          unique_keys: [["student_id", "course_id", "term"]],
+          accepted_values_json: JSON.stringify({ status: ["completed", "withdrawn"] }),
+          ranges_json: JSON.stringify({ gpa: "0.0..4.0" }),
+          schema_json: JSON.stringify({ gpa: "float" }),
+          tags: ["ferpa", "tier-1"],
+          state: null,
+          blast_radius: {
+            asset_key: "stg_enrollments",
+            downstream_assets: ["retention_cohorts", "board_kpis"],
+            impacted_metrics: ["avg_gpa"],
+            impacted_dashboards: ["Dean GPA Card (avg_gpa)"],
+            impacted_consumers: ["ir-team", "board-reporting"],
+            privacy_tags: ["ferpa", "tier-1"],
+            total_impacted_objects: 4,
+          },
+        },
+      ],
+    };
+
+    render(<ContractsStudio {...props} />);
+    expect(screen.getByText(/Data Contracts, Freshness SLAs & Blast-Radius Center/)).toBeTruthy();
+    expect(screen.getByText("Downstream Blast Radius (4 impacted object(s))")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Verify All Contracts" }));
+    await waitFor(() => {
+      expect(screen.getByTestId("violations-stg_enrollments_sla")).toBeTruthy();
+    });
+    expect(screen.getByText(/Column 'gpa' has 3 row\(s\) outside range 0\.0\.\.4\.0/)).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Rollback to v1" }));
+    await waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledWith(
+        "/api/virtual-envs/rollback",
+        expect.objectContaining({
+          method: "POST",
+          body: JSON.stringify({ env_name: "prod", version: 1 }),
+        }),
+      );
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Export ODCS v3 YAML" }));
+    await waitFor(() => {
+      expect(screen.getByTestId("odcs-yaml-preview").textContent).toContain("apiVersion: v3.0.0");
+    });
   });
 });

@@ -7,7 +7,7 @@ import McpModal from "./McpModal";
 
 interface ControlShellProps {
   shared: SharedProps;
-  activeRoute: "graph" | "sources" | "runs" | "schedules" | "metrics" | "governance" | "detail";
+  activeRoute: "graph" | "sources" | "runs" | "schedules" | "metrics" | "contracts" | "governance" | "detail";
   virtualEnv?: string;
   children: ReactNode;
 }
@@ -30,6 +30,7 @@ export default function ControlShell({
     { id: "runs", label: "Runs & Stages", href: "/runs" },
     { id: "schedules", label: "Schedules & Alerts", href: "/schedules" },
     { id: "metrics", label: "Metrics & BI", href: "/metrics" },
+    { id: "contracts", label: "Contracts & SLAs", href: "/contracts" },
     { id: "governance", label: "Governance & Ledger", href: "/governance" },
   ];
 

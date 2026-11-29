@@ -11,6 +11,8 @@ SensorDef(..),
 AssetDef(..),
 SourceDef(..),
 MetricDef(..),
+RangeRule(..),
+ContractDef(..),
 Manifest(..),
 ConfigError(..),
 config_err_text,
@@ -175,6 +177,32 @@ struct MetricDef
   owner: Text
 end
 
+struct RangeRule
+  column: Text
+  min_val: Option(Float)
+  max_val: Option(Float)
+  raw: Text
+end
+
+struct ContractDef
+  key: Text
+  asset: Text
+  description: Text
+  owner: Text
+  consumers: List(Text)
+  severity: Text
+  freshness_sla_sec: Option(Int)
+  freshness_sla_raw: Option(Text)
+  min_rows: Option(Int)
+  max_rows: Option(Int)
+  not_null: List(Text)
+  unique_keys: List(List(Text))
+  accepted_values: Map(Text, List(Text))
+  ranges: List(RangeRule)
+  schema: Map(Text, Text)
+  tags: List(Text)
+end
+
 struct Manifest
   root_path: Text
   project: ProjectConfig
@@ -184,6 +212,7 @@ struct Manifest
   sources: List(SourceDef)
   sensors: List(SensorDef)
   metrics: List(MetricDef)
+  contracts: List(ContractDef)
   discovered_secret_vars: List(Text)
 end
 
@@ -1075,6 +1104,233 @@ fn parse_metrics(doc: Map(Text, Json), assets: List(AssetDef)) : Result(List(Met
   Ok(out.sort_by(fn(mt) mt.key end))
 end
 
+fn parse_range_bound(ckey: Text, col: Text, s_raw: Text, side: Text) : Result(Option(Float), ConfigError)
+  s = s_raw.trim
+  return Ok(None) if s.empty?
+  case s.to_float
+    Some(f) if not f.nan? and not f.infinite?: Ok(Some(f))
+    Some(_) | None:
+      Error(
+        ValidationError(
+          reason: "contract '#{ckey}' range '#{col}' has invalid #{side} bound '#{s}'"
+        )
+      )
+  end
+end
+
+fn parse_range_rule(ckey: Text, col: Text, raw: Text) : Result(RangeRule, ConfigError)
+  parts = raw.trim.split("..")
+  if parts.size != 2
+    return Error(
+      ValidationError(
+        reason: "contract '#{ckey}' range '#{col}' = '#{raw}' must use 'min..max' syntax"
+      )
+    )
+  end
+  lo_opt = try parse_range_bound(ckey, col, parts.get(0) or "", "min")
+  hi_opt = try parse_range_bound(ckey, col, parts.get(1) or "", "max")
+  if lo_opt is None and hi_opt is None
+    return Error(
+      ValidationError(reason: "contract '#{ckey}' range '#{col}' must specify at least one bound")
+    )
+  end
+  case (lo_opt, hi_opt)
+    (Some(lo), Some(hi)) if lo > hi:
+      return Error(
+        ValidationError(
+          reason: "contract '#{ckey}' range '#{col}' has min (#{lo}) > max (#{hi})"
+        )
+      )
+    (_, _): Unit
+  end
+  Ok(RangeRule(column: col, min_val: lo_opt, max_val: hi_opt, raw: raw.trim))
+end
+
+fn parse_contracts(doc: Map(Text, Json), assets: List(AssetDef)) : Result(List(ContractDef), ConfigError)
+  by_asset = assets.map(fn(a) (a.key, a) end).to_map
+  var out = []
+  for (ckey, cval) in Toml.obj_table(doc, "contract").entries
+    case cval
+      Json.Object(tbl):
+        asset_key = (Toml.obj_str(tbl, "asset") or "").trim
+        asset_def = try (by_asset.get(asset_key)).or_fail(
+          ValidationError(reason: "contract '#{ckey}' references unknown asset '#{asset_key}'")
+        )
+        sev = (Toml.obj_str(tbl, "severity") or "block").trim.ascii_lowercase
+        if not ["block", "warn"].contains?(sev)
+          return Error(
+            ValidationError(reason: "contract '#{ckey}' severity must be 'block' or 'warn'")
+          )
+        end
+        sla_raw_opt = opt_nonempty(Toml.obj_str(tbl, "freshness_sla"))
+        sla_sec_opt = case sla_raw_opt
+          Some(sr):
+            case parse_duration_sec(sr)
+              Some(sec) if sec > 0: Some(sec)
+              Some(_) | None:
+                return Error(
+                  ValidationError(
+                    reason: "contract '#{ckey}' has invalid positive duration freshness_sla '#{sr}'"
+                  )
+                )
+            end
+          None: None
+        end
+        min_r = Toml.obj_int(tbl, "min_rows")
+        max_r = Toml.obj_int(tbl, "max_rows")
+        case min_r
+          Some(n) if n < 0:
+            return Error(ValidationError(reason: "contract '#{ckey}' min_rows must be >= 0"))
+          Some(_) | None: Unit
+        end
+        case max_r
+          Some(n) if n < 0:
+            return Error(ValidationError(reason: "contract '#{ckey}' max_rows must be >= 0"))
+          Some(_) | None: Unit
+        end
+        case (min_r, max_r)
+          (Some(lo), Some(hi)) if lo > hi:
+            return Error(ValidationError(reason: "contract '#{ckey}' has min_rows > max_rows"))
+          (_, _): Unit
+        end
+
+        not_null = Toml.obj_str_list(tbl, "not_null").map(fn(c) c.trim end).filter(
+          fn(c) not c.empty? end
+        ).unique
+        for c in not_null
+          if not valid_sql_ident?(c)
+            return Error(
+              ValidationError(reason: "contract '#{ckey}' not_null has invalid column '#{c}'")
+            )
+          end
+        end
+
+        var uniq_keys = []
+        for raw_u in Toml.obj_str_list(tbl, "unique")
+          cols = raw_u.split(",").map(fn(c) c.trim end).filter(fn(c) not c.empty? end).unique
+          if cols.empty?
+            return Error(ValidationError(reason: "contract '#{ckey}' unique rule cannot be empty"))
+          end
+          for c in cols
+            if not valid_sql_ident?(c)
+              return Error(
+                ValidationError(reason: "contract '#{ckey}' unique has invalid column '#{c}'")
+              )
+            end
+          end
+          uniq_keys = uniq_keys.append(cols)
+        end
+
+        var acc_map = {}
+        for (col_raw, vals_j) in Toml.obj_table(tbl, "accepted_values").entries
+          col = col_raw.trim
+          if not valid_sql_ident?(col)
+            return Error(
+              ValidationError(
+                reason: "contract '#{ckey}' accepted_values has invalid column '#{col}'"
+              )
+            )
+          end
+          allowed = case vals_j
+            Json.Array(items):
+              var xs = []
+              for it in items
+                case it
+                  Json.String(s): xs = xs.append(s)
+                  Json.Number(_): xs = xs.append(it.to_text)
+                  Json.Boolean(b): xs = xs.append(if b: "true" else: "false")
+                  Json.Null | Json.Array(_) | Json.Object(_):
+                    return Error(
+                      ValidationError(
+                        reason: "contract '#{ckey}' accepted_values['#{col}'] entries must be scalars"
+                      )
+                    )
+                end
+              end
+              xs.unique
+            Json.Null | Json.Boolean(_) | Json.Number(_) | Json.String(_) | Json.Object(_):
+              return Error(
+                ValidationError(
+                  reason: "contract '#{ckey}' accepted_values['#{col}'] must be a list"
+                )
+              )
+          end
+          if allowed.empty?
+            return Error(
+              ValidationError(
+                reason: "contract '#{ckey}' accepted_values['#{col}'] cannot be empty"
+              )
+            )
+          end
+          acc_map = acc_map.set(col, allowed)
+        end
+
+        var ranges = []
+        for (col_raw, rng_raw) in Toml.obj_str_map(tbl, "range").entries
+          col = col_raw.trim
+          if not valid_sql_ident?(col)
+            return Error(
+              ValidationError(reason: "contract '#{ckey}' range has invalid column '#{col}'")
+            )
+          end
+          rule = try parse_range_rule(ckey, col, rng_raw)
+          ranges = ranges.append(rule)
+        end
+        ranges = ranges.sort_by(fn(r) r.column end)
+
+        var sch_map = {}
+        for (col_raw, ty_raw) in Toml.obj_str_map(tbl, "schema").entries
+          col = col_raw.trim
+          ty = ty_raw.trim.ascii_lowercase
+          if not valid_sql_ident?(col)
+            return Error(
+              ValidationError(reason: "contract '#{ckey}' schema has invalid column '#{col}'")
+            )
+          end
+          if not ["int", "float", "bool", "text", "json"].contains?(ty)
+            return Error(
+              ValidationError(
+                reason: "contract '#{ckey}' column '#{col}' has unsupported schema type '#{ty}'"
+              )
+            )
+          end
+          sch_map = sch_map.set(col, ty)
+        end
+
+        own = case Toml.obj_str(tbl, "owner")
+          Some(o) if not o.trim.empty?: o.trim
+          Some(_) | None: asset_def.owner
+        end
+        consumers = Toml.obj_str_list(tbl, "consumers").map(fn(c) c.trim end).filter(
+          fn(c) not c.empty? end
+        ).unique
+        tags = Toml.obj_str_list(tbl, "tags").map(fn(t) t.trim end).filter(fn(t) not t.empty? end).unique
+        out = out.append(
+          ContractDef(
+            key: ckey,
+            asset: asset_key,
+            description: (Toml.obj_str(tbl, "description") or "").trim,
+            owner: own,
+            consumers: consumers,
+            severity: sev,
+            freshness_sla_sec: sla_sec_opt,
+            freshness_sla_raw: sla_raw_opt,
+            min_rows: min_r,
+            max_rows: max_r,
+            not_null: not_null,
+            unique_keys: uniq_keys,
+            accepted_values: acc_map,
+            ranges: ranges,
+            schema: sch_map,
+            tags: tags
+          )
+        )
+      Json.Null | Json.Boolean(_) | Json.Number(_) | Json.String(_) | Json.Array(_): Unit
+    end
+  end
+  Ok(out.sort_by(fn(c) c.key end))
+end
+
 ## Parses a single TOML string directly (primarily for unit tests and in-memory manifests).
 fn parse_manifest_text(src: Text, host_env: Env) : Result(Manifest, ConfigError)
   doc = try Toml.parse(src).map_error(fn(e) TomlSyntaxError(path: "danaflow.toml", error: e) end)
@@ -1139,6 +1395,7 @@ fn parse_manifest_text(src: Text, host_env: Env) : Result(Manifest, ConfigError)
   discovered = discovered.concat(src_secrets)
   sorted_assets = assets.concat(src_assets).sort_by(fn(a) a.key end)
   metrics = try parse_metrics(doc, sorted_assets)
+  contracts = try parse_contracts(doc, sorted_assets)
   Ok(
     Manifest(
       root_path: "danaflow.toml",
@@ -1149,6 +1406,7 @@ fn parse_manifest_text(src: Text, host_env: Env) : Result(Manifest, ConfigError)
       sources: sources,
       sensors: parse_sensors(doc),
       metrics: metrics,
+      contracts: contracts,
       discovered_secret_vars: discovered.unique
     )
   )
@@ -1182,6 +1440,7 @@ fn load_manifest(rf: ReadFiles, toml_path: Text, host_env: Env) : Result(Manifes
       sources: m.sources,
       sensors: m.sensors,
       metrics: m.metrics,
+      contracts: m.contracts,
       discovered_secret_vars: m.discovered_secret_vars
     )
   )
@@ -1555,6 +1814,64 @@ test "load_manifest handles includes, env expansion, runkeel/dbt import, and sca
 
   assert parse_manifest_text(
     "[asset.dup]\ncmd = \"true\"\n[source.dup]\nkind = \"file\"\npath = \"x.csv\"\n",
+    Env.of({})
+  ) is Error(_)
+
+  # Declarative [contract.*] parsing, SLA duration, composite uniqueness, range rules, and rejections
+  m_with_contracts = case parse_manifest_text(
+    """
+    [project]
+    name = "contracts-test"
+
+    [asset.stg_orders]
+    sql = "sql/stg_orders.sql"
+    owner = "commerce-eng"
+
+    [contract.stg_orders_sla]
+    asset = "stg_orders"
+    consumers = ["revops", "finance-bi"]
+    severity = "block"
+    freshness_sla = "6h"
+    min_rows = 10
+    max_rows = 100000
+    not_null = ["order_id", "amount"]
+    unique = ["order_id", "tenant_id,external_id"]
+    accepted_values = { status = ["paid", "refunded"] }
+    range = { amount = "0.01..99999.0" }
+    schema = { order_id = "text", amount = "float", status = "text" }
+    tags = ["sox"]
+    """,
+    Env.of({})
+  )
+    Ok(v): v
+    Error(_): stop "contracts manifest"
+  end
+  assert m_with_contracts.contracts.size == 1
+  c_ord = m_with_contracts.contracts.first or stop "contract"
+  assert c_ord.owner == "commerce-eng"
+  assert c_ord.freshness_sla_sec == Some(21600)
+  assert c_ord.unique_keys == [["order_id"], ["tenant_id", "external_id"]]
+  assert (c_ord.accepted_values.get("status") or []) == ["paid", "refunded"]
+  assert c_ord.ranges.size == 1
+  r0 = c_ord.ranges.first or stop "range"
+  assert r0.column == "amount"
+  assert r0.min_val == Some(0.01)
+  assert r0.max_val == Some(99999.0)
+
+  assert parse_manifest_text(
+    "[contract.missing_asset]\nasset = \"nope\"\n",
+    Env.of({})
+  ) is Error(_)
+  assert parse_manifest_text(
+    "[asset.a]\ncmd = \"true\"\n[contract.bad_sev]\nasset = \"a\"\nseverity = \"ignore\"\n",
+    Env.of({})
+  ) is Error(_)
+  assert parse_manifest_text(
+    "[asset.a]\ncmd = \"true\"\n[contract.bad_range]\nasset = \"a\"\nrange = { gpa = \"4.0..0.0\" }\n",
+    Env.of({})
+  ) is Error(_)
+  assert parse_manifest_text(
+    "[asset.a]\ncmd = \"true\"\n[contract.bad_ident]\nasset = \"a\"\nnot_null = [\"col; DROP TABLE a\"]\n",
     Env.of({})
   ) is Error(_)
 end

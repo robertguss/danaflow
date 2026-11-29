@@ -57,7 +57,10 @@ delete_dashboard_card,
 list_source_states,
 get_source_state,
 record_source_sync,
-reset_source_watermark
+reset_source_watermark,
+list_contract_statuses,
+get_contract_status,
+upsert_contract_status
 
 use Arvo.Modb.Search
 use Engine.Cron
@@ -78,6 +81,7 @@ use Store.Schema{
   AssetRecord,
   AuditItem,
   CheckRecord,
+  ContractStatusRecord,
   DashboardCardRecord,
   ObservationRecord,
   PartitionStateRecord,
@@ -96,6 +100,7 @@ use Store.Schema{
   asset_fts_doc,
   assets_table,
   check_results_table,
+  contracts_table,
   counters_table,
   dashboards_table,
   ledger_schema,
@@ -3122,6 +3127,87 @@ fn reset_source_watermark(
   )
 end
 
+## Lists persisted Data Contract verification records ordered by key (`ReadFiles`-only).
+fn list_contract_statuses(rf: ReadFiles, path: Text) : Result(List(ContractStatusRecord), StoreError)
+  return Ok([]) if not rf.exists?(path)
+  rows = try Ledger.read_locked(
+    rf,
+    path,
+    ledger_schema(),
+    map_ledger,
+    fn(db)
+      pairs = try Table.all(Ledger.store(db), contracts_table()).map_error(map_table)
+      Ok(pairs.map(fn(p) p.1 end))
+    end
+  )
+  Ok(rows.sort_by(fn(c) c.contract_key end))
+end
+
+## Fetches persisted Data Contract status for a single contract key (`ReadFiles`-only).
+fn get_contract_status(rf: ReadFiles, path: Text, contract_key: Text) : Result(
+  Option(ContractStatusRecord),
+  StoreError
+)
+  return Ok(None) if not rf.exists?(path)
+  clean_k = contract_key.trim
+  Ledger.read_locked(
+    rf,
+    path,
+    ledger_schema(),
+    map_ledger,
+    fn(db)
+      Table.get(Ledger.store(db), contracts_table(), clean_k).map_error(map_table)
+    end
+  )
+end
+
+## Records a Data Contract verification result into the hash-chained MoDB Ledger.
+fn upsert_contract_status(
+  files: Files,
+  path: Text,
+  clock: Clock,
+  rec: ContractStatusRecord,
+  principal: Text
+) : Result(ContractStatusRecord, StoreError)
+  clean_k = rec.contract_key.trim
+  return Error(Schema.StoreBadInput(reason: "contract_key is required")) if clean_k.empty?
+  now = clock.now
+  Ledger.locked(
+    files,
+    path,
+    ledger_schema(),
+    now,
+    map_ledger,
+    fn(db)
+      meta = Ledger.WriteMeta(
+        principal: principal,
+        action: "contract.verify",
+        reason: "contract '#{clean_k}' on #{rec.asset_key} (#{rec.status})",
+        at: now
+      )
+      (_db2, out) = try Ledger.transact(
+        db,
+        meta,
+        "contract.verify #{clean_k}: #{rec.status} (passed=#{rec.checks_passed}, failed=#{rec.checks_failed})",
+        Json.Object({
+          "contract_key": Json.String(clean_k),
+          "asset_key": Json.String(rec.asset_key),
+          "virtual_env": Json.String(rec.virtual_env),
+          "status": Json.String(rec.status),
+          "checks_passed": Json.int(rec.checks_passed),
+          "checks_failed": Json.int(rec.checks_failed)
+        }),
+        map_ledger,
+        fn(tx)
+          t1 = try Table.put(tx, contracts_table(), clean_k, rec).map_error(map_table)
+          Ok((t1, rec))
+        end
+      )
+      Ok(out)
+    end
+  )
+end
+
 fn must_ok_cp(res: Result(T, StoreError)) : T
   case res
     Ok(v): v
@@ -3395,4 +3481,29 @@ test "ControlPlane sync_manifest is idempotent, preserves cached introspection, 
   assert govsnap.ledger_verified
   assert govsnap.assets.size == 2
   assert not govsnap.audit_feed.empty?
+
+  # Contract status persistence round-trip
+  crec = ContractStatusRecord(
+    contract_key: "stg_sla",
+    asset_key: "stg",
+    virtual_env: "prod",
+    status: "pass",
+    severity: "block",
+    freshness_ok: true,
+    age_seconds: Some(60),
+    freshness_sla_sec: Some(3600),
+    row_count: Some(25),
+    checks_passed: 3,
+    checks_failed: 0,
+    violations_json: "[]",
+    blast_radius_json: "{}",
+    last_verified_at: clk2.now.to_text,
+    last_run_id: Some(run1.id),
+    verified_by: "test"
+  )
+  _uc = must_ok_cp(upsert_contract_status(files, dbp, clk2, crec, "test"))
+  listed_c = must_ok_cp(list_contract_statuses(files.read_only, dbp))
+  assert listed_c.size == 1
+  got_c = must_ok_cp(get_contract_status(files.read_only, dbp, "stg_sla")) or stop "get contract"
+  assert got_c.status == "pass"
 end

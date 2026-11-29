@@ -61,6 +61,11 @@ api_sync_source,
 api_reset_source_watermark,
 api_source_quarantine,
 api_ci_diff,
+ContractsStudioProps(..),
+show_contracts_studio,
+api_list_contracts,
+api_verify_contracts,
+api_blast_radius,
 webhook_sensor,
 post_mcp,
 job_scheduler_tick,
@@ -80,6 +85,7 @@ use Auth.Guard
 use Command
 use Date
 use Engine.CiDiff
+use Engine.Contracts
 use Engine.Dag
 use Engine.Executor
 use Engine.Ingest
@@ -238,6 +244,16 @@ struct SourcesStudioProps
   sources: List(SourceCatalogView)
 end
 
+struct ContractsStudioProps
+  project_name: Text
+  active_env: Text
+  ledger_verified: Bool
+  ledger_tip_hash: Text
+  ledger_entries: Int
+  contracts: List(Contracts.ContractCatalogView)
+  virtual_envs: List(VirtualEnvSnapshot)
+end
+
 struct LoginProps
   auth_required: Bool
   default_email: Text
@@ -288,6 +304,12 @@ fn contracts() : List(Inertia.PageContract)
     Inertia.page_contract[SourcesStudioProps, SharedProps](
       "SourcesStudio",
       ["/sources"],
+      Inertia.Of,
+      Inertia.Of
+    ),
+    Inertia.page_contract[ContractsStudioProps, SharedProps](
+      "ContractsStudio",
+      ["/contracts"],
       Inertia.Of,
       Inertia.Of
     ),
@@ -1395,6 +1417,182 @@ fn api_ci_diff(
     p.email
   ).map_error(fn(e) AppBadRequest(reason: e) end)
   Ok(publish_ws(Api.json_response(200, report.to_json), "ci_diff.completed"))
+end
+
+## `GET /contracts` — Data Contracts, Freshness SLAs & Blast-Radius Incident Center (`ReadFiles`-only).
+fn show_contracts_studio(
+  req: Api.Request,
+  rf: ReadFiles,
+  clock: Clock,
+  env: Env
+) : Result(Api.Response, AppError)
+  principal = case Guard.authenticate_session(req, rf, clock, env)
+    Ok(p): p
+    Error(_): return Ok(Inertia.redirect("/login"))
+  end
+  cfg = try load_inertia_config(rf, env)
+  if Inertia.check_version(req, cfg) is Some(c)
+    return Ok(c)
+  end
+  m = try Config.load_manifest(rf, Runner.manifest_path(env), env).map_error(
+    fn(e) AppServerFailed(reason: Config.config_err_text(e)) end
+  )
+  env_name = Runner.env_name_from_env(env)
+  prof = Config.active_env_profile(m, env_name)
+  dbp = db_path(env)
+  catalog = Contracts.build_contract_catalog(rf, dbp, m)
+  venvs = if rf.exists?(dbp)
+    case ControlPlane.list_virtual_envs(rf, dbp)
+      Ok(vs): vs.filter(fn(v) v.env_name == prof.virtual_env end)
+      Error(_): []
+    end
+  else
+    []
+  end
+  (ver, tip, cnt) = if rf.exists?(dbp)
+    case ControlPlane.verify_ledger(rf, dbp)
+      Ok(rep): (true, rep.audit.last_hash, rep.audit.entry_count)
+      Error(_): (false, "", 0)
+    end
+  else
+    (false, "", 0)
+  end
+  fk = flash_key(env)
+  (flash, had_f) = Flash.take(req, fk)
+  props = ContractsStudioProps(
+    project_name: m.project.name,
+    active_env: prof.virtual_env,
+    ledger_verified: ver,
+    ledger_tip_hash: tip,
+    ledger_entries: cnt,
+    contracts: catalog,
+    virtual_envs: venvs
+  )
+  res = Inertia.render(
+    req,
+    cfg,
+    "ContractsStudio",
+    json_to_obj(props.to_json),
+    make_shared(Some(principal), flash, m.project.name, env)
+  )
+  Ok(Flash.clear_if_present(res, had_f, Guard.secure_cookies?(env)))
+end
+
+## `GET /api/contracts` — Lists data contracts with statuses & blast radius, or ODCS YAML (`?format=odcs`).
+fn api_list_contracts(
+  req: Api.Request,
+  rf: ReadFiles,
+  clock: Clock,
+  env: Env
+) : Result(Api.Response, AppError)
+  _p = try Guard.authorize_request(req, rf, clock, env).map_error(map_guard)
+  m = try Config.load_manifest(rf, Runner.manifest_path(env), env).map_error(
+    fn(e) AppServerFailed(reason: Config.config_err_text(e)) end
+  )
+  fmt = (Api.query_param(req, "format") or "").trim.ascii_lowercase
+  if fmt == "odcs" or fmt == "yaml"
+    yaml = Contracts.render_odcs_yaml(
+      m,
+      Api.query_param(req, "asset_key"),
+      Api.query_param(req, "contract_key")
+    )
+    return Ok(
+      Api.Response(
+        status: 200,
+        headers: [("Content-Type", "text/yaml; charset=utf-8")],
+        body: yaml.bytes
+      )
+    )
+  end
+  env_name = Runner.env_name_from_env(env)
+  prof = Config.active_env_profile(m, env_name)
+  catalog = Contracts.build_contract_catalog(rf, db_path(env), m)
+  Ok(
+    Api.json_response(
+      200,
+      Json.Object({
+        "project": Json.String(m.project.name),
+        "virtual_env": Json.String(prof.virtual_env),
+        "contracts": catalog.to_json
+      })
+    )
+  )
+end
+
+## `POST /api/contracts/verify` — Verifies declarative `[contract.*]` rules and freshness SLAs.
+fn api_verify_contracts(
+  req: Api.Request,
+  files: Files,
+  cmd: Command,
+  net: Network,
+  clock: Clock,
+  env: Env
+) : Result(Api.Response, AppError)
+  p = try require_auth_for_mutation(req, files.read_only, clock, env)
+  m = try Config.load_manifest(files.read_only, Runner.manifest_path(env), env).map_error(
+    fn(e) AppServerFailed(reason: Config.config_err_text(e)) end
+  )
+  body = try parse_body(req)
+  asset_opt = case body.text_at("asset_key")
+    Some(s) if not s.trim.empty?: Some(s.trim)
+    Some(_) | None: None
+  end
+  contract_opt = case body.text_at("contract_key")
+    Some(s) if not s.trim.empty?: Some(s.trim)
+    Some(_) | None: None
+  end
+  venv_opt = case body.text_at("virtual_env")
+    Some(s) if not s.trim.empty?: Some(s.trim)
+    Some(_) | None: None
+  end
+  strict? = body.bool_at("strict") or false
+  notify? = body.bool_at("notify") or false
+  rep = try Contracts.verify_contracts(
+    files,
+    cmd,
+    net,
+    clock,
+    env,
+    m,
+    asset_opt,
+    contract_opt,
+    venv_opt,
+    true,
+    true,
+    notify?,
+    strict?,
+    p.email
+  ).map_error(fn(e) AppBadRequest(reason: e) end)
+  Ok(publish_ws(Api.json_response(200, rep.to_json), "contracts.verified"))
+end
+
+## `GET /api/contracts/blast-radius/:asset` — Computes downstream blast radius (`ReadFiles`-only).
+fn api_blast_radius(
+  req: Api.Request,
+  rf: ReadFiles,
+  clock: Clock,
+  env: Env,
+  asset: Text
+) : Result(Api.Response, AppError)
+  _p = try Guard.authorize_request(req, rf, clock, env).map_error(map_guard)
+  m = try Config.load_manifest(rf, Runner.manifest_path(env), env).map_error(
+    fn(e) AppServerFailed(reason: Config.config_err_text(e)) end
+  )
+  clean_a = asset.trim
+  _exists = try (m.assets.find(fn(a) a.key == clean_a end)).or_fail(
+    AppNotFound(reason: "asset '#{clean_a}' not found")
+  )
+  dbp = db_path(env)
+  dashboards = if rf.exists?(dbp)
+    case ControlPlane.list_dashboards(rf, dbp)
+      Ok(ds): ds
+      Error(_): []
+    end
+  else
+    []
+  end
+  blast = Contracts.compute_blast_radius(m, clean_a, dashboards)
+  Ok(Api.json_response(200, blast.to_json))
 end
 
 ## `GET /governance` — Cryptographic Ledger Proof, Policy, Search & Doctor (`ReadFiles`-only).

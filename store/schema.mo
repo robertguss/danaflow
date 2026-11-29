@@ -16,6 +16,7 @@ worlds_meta_bucket,
 users_bucket,
 dashboards_bucket,
 sources_bucket,
+contracts_bucket,
 counters_bucket,
 AssetRecord(..),
 RunRecord(..),
@@ -30,6 +31,7 @@ StageWorldMeta(..),
 AdminUserRecord(..),
 DashboardCardRecord(..),
 SourceStateRecord(..),
+ContractStatusRecord(..),
 AuditItem(..),
 SearchHitView(..),
 WorldStageDiffArgs(..),
@@ -57,6 +59,7 @@ worlds_meta_table,
 users_table,
 dashboards_table,
 sources_table,
+contracts_table,
 counters_table,
 ledger_schema,
 search_fts_index,
@@ -86,6 +89,7 @@ worlds_meta_bucket = "df_worlds_meta"
 users_bucket = "df_users"
 dashboards_bucket = "df_dashboards"
 sources_bucket = "df_sources"
+contracts_bucket = "df_contracts"
 counters_bucket = "df_counters"
 
 ## Resolves control-plane MoDB file path (`DANAFLOW_DB_PATH` or `.danaflow/danaflow.modb`).
@@ -299,6 +303,25 @@ struct SourceStateRecord
   updated_at: Text
 end
 
+struct ContractStatusRecord
+  contract_key: Text
+  asset_key: Text
+  virtual_env: Text
+  status: Text
+  severity: Text
+  freshness_ok: Bool
+  age_seconds: Option(Int)
+  freshness_sla_sec: Option(Int)
+  row_count: Option(Int)
+  checks_passed: Int
+  checks_failed: Int
+  violations_json: Text
+  blast_radius_json: Text
+  last_verified_at: Text
+  last_run_id: Option(Text)
+  verified_by: Text
+end
+
 struct AuditItem
   seq: Int
   principal: Text
@@ -438,6 +461,10 @@ end
 
 fn sources_table() : Table.Table(Text, SourceStateRecord)
   Table.text_key[SourceStateRecord](sources_bucket)
+end
+
+fn contracts_table() : Table.Table(Text, ContractStatusRecord)
+  Table.text_key[ContractStatusRecord](contracts_bucket)
 end
 
 fn counters_table() : Table.Table(Text, Int)

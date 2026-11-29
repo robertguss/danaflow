@@ -20,6 +20,7 @@ build_lineage_payload
 
 use Arvo.Live
 use Command
+use Engine.Contracts
 use Engine.Cron
 use Engine.Dag{ExecutionPlan}
 use Engine.Diff
@@ -693,8 +694,13 @@ fn run_cron_scheduler_tick(
 ) : Result(Unit, Text)
   dbp = db_path(env)
   return Ok(Unit) if not files.read_only.exists?(manifest_path(env))
-  if not files.read_only.exists?(dbp)
-    (_m, _p, _a, _g) = try load_and_sync(files, cmd, net, clock, env, false, "danaflow-scheduler")
+  m_for_sla = if not files.read_only.exists?(dbp)
+    (m0, _p, _a, _g) = try load_and_sync(files, cmd, net, clock, env, false, "danaflow-scheduler")
+    m0
+  else
+    try Config.load_manifest(files.read_only, manifest_path(env), env).map_error(
+      fn(e) Config.config_err_text(e) end
+    )
   end
   scheds = try ControlPlane.list_schedules(files.read_only, dbp).map_error(
     fn(e) Schema.store_err_text(e) end
@@ -743,6 +749,7 @@ fn run_cron_scheduler_tick(
       _tr = trigger_sensor_if_due(files, cmd, net, clock, rng, env, s)
     end
   end
+  _sla = Contracts.check_freshness_slas(files, cmd, net, clock, env, m_for_sla)
   Ok(Unit)
 end
 

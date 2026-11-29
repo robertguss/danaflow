@@ -32,6 +32,9 @@ const MCP_TOOLS = [
   "danaflow_sync_source",
   "danaflow_source_quarantine",
   "danaflow_ci_diff",
+  "danaflow_list_contracts",
+  "danaflow_verify_contracts",
+  "danaflow_blast_radius",
 ];
 
 const MCP_RESOURCES = [
@@ -41,6 +44,7 @@ const MCP_RESOURCES = [
   "danaflow://policy",
   "danaflow://metrics",
   "danaflow://sources",
+  "danaflow://contracts",
 ];
 
 export default function McpModal({ open, onClose, mcpUrl }: McpModalProps) {
