@@ -63,9 +63,10 @@ Usage:
   danaflow backfill [MANIFEST] --asset KEY --partitions k1,k2,...
   danaflow promote <WORLD_ID> [MANIFEST] [--env prod]
   danaflow rollback --version N [MANIFEST] [--env prod]
-  danaflow init [--name NAME] [--ci] [--write]
+  danaflow init [--name NAME] [--ci|--render] [--write]
   danaflow ci-diff [MANIFEST] [--base prod] [--head pr_stage] [--select a+] [--git-diff origin/main] [--markdown] [--fail-on-breaking] [--github-pr N]
-  danaflow import <runkeel|dbt> <PATH>
+  danaflow import <runkeel|dbt> <PATH> [--dialect auto|postgres|duckdb|sqlite] [--write] [--output FILE] [--report]
+  danaflow smoke [MANIFEST] [--port 18108]
   danaflow mcp [--url http://127.0.0.1:8095/mcp] [--token TOKEN]
 EOF
 }
@@ -331,6 +332,9 @@ case "$SUB" in
     ;;
   mcp)
     run_mcp_stdio "$@"
+    ;;
+  smoke)
+    exec python3 "$DANAFLOW_ROOT/bin/danaflow-smoke.py" "$@"
     ;;
   init|import)
     exec "$MO_BIN" run --root "$(pwd)" "$DANAFLOW_ROOT/main.mo" "$SUB" "$@"

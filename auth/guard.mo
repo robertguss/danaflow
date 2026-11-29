@@ -61,12 +61,22 @@ fn session_cfg(env: Env) : Session.SessionConfig
 end
 
 fn app_secret_key(env: Env) : Result(Bytes, GuardError)
-  hex = (env.get("ARVO_SECRET_KEY") or "").trim
-  return Error(AuthMisconfigured(reason: "ARVO_SECRET_KEY is required when auth is enabled")) if hex.empty?
-  case Bytes.from_hex(hex)
+  raw = (env.get("ARVO_SECRET_KEY") or "").trim
+  return Error(AuthMisconfigured(reason: "ARVO_SECRET_KEY is required when auth is enabled")) if raw.empty?
+  case Bytes.from_hex(raw)
     Some(k) if k.size == 32: Ok(k)
     Some(_) | None:
-      Error(AuthMisconfigured(reason: "ARVO_SECRET_KEY must be 64 hex chars (32 bytes)"))
+      # Render `generateValue: true` generates URL-safe high-entropy secrets (~32-44 chars, non-hex).
+      # Derive a fixed 32-byte key via SHA-256 whenever >= 32 bytes are provided; reject shorter keys.
+      if raw.byte_count >= 32
+        Ok(Crypto.sha256(raw.bytes))
+      else
+        Error(
+          AuthMisconfigured(
+            reason: "ARVO_SECRET_KEY must be 64 hex chars or a secret of at least 32 characters"
+          )
+        )
+      end
   end
 end
 
@@ -204,4 +214,16 @@ test "Auth.Guard allows local loopback and enforces token/session on non-loopbac
   assert ok_res is Ok(_)
   bad_res = authorize_request(Api.get("/api/assets").with_bearer("wrong"), files.read_only, Clock.fixed(Time.parse("2026-11-28T20:00:00Z") or stop "t"), render_ok)
   assert bad_res is Error(AuthUnauthenticated)
+
+  # Render-style high-entropy base64/alphanumeric generated secret (>= 32 chars) is accepted cleanly
+  render_gen_env = Env.of({
+    "MO_SERVE_BIND": "0.0.0.0",
+    "ARVO_SECRET_KEY": "rNd_92KlmPqR7xYz48AbCdEfGhIjKlMnOpQrStUvWxYz",
+    "DANAFLOW_ADMIN_PASSWORD": "render-admin-password-123"
+  })
+  assert validate_startup_security(render_gen_env) == Ok(true)
+  assert app_secret_key(render_gen_env) is Ok(_)
+
+  short_env = Env.of({"ARVO_SECRET_KEY": "short-key"})
+  assert app_secret_key(short_env) is Error(AuthMisconfigured(reason: _))
 end

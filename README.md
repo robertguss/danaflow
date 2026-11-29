@@ -180,3 +180,24 @@ parquet_compression = "zstd"
   - `./bin/danaflow parquet <PATH_OR_GLOB_OR_S3> [--limit N]` — inspect schema, row counts, row groups, byte size, and sample rows with zero data copying (`GET /assets/:key` **Export Parquet** button, `POST /api/assets/:key/export-parquet`, `POST /api/parquet/inspect`).
   - **S3 / R2 / MinIO Env Vars:** `DANAFLOW_S3_ACCESS_KEY_ID` / `AWS_ACCESS_KEY_ID` / `R2_ACCESS_KEY_ID`, `DANAFLOW_S3_SECRET_ACCESS_KEY` / `AWS_SECRET_ACCESS_KEY` / `R2_SECRET_ACCESS_KEY`, `DANAFLOW_S3_REGION`, and `DANAFLOW_S3_ENDPOINT` / `R2_ENDPOINT` / `R2_ACCOUNT_ID` (all auto-redacted by `Engine.Scrub`).
   - **MCP 2025-03-26 (33 tools, 7 resources):** Adds `danaflow_export_parquet` and `danaflow_inspect_parquet`.
+
+## Migration Importers (`import dbt` / `import runkeel`) & 1-Click Render Production Blueprint
+
+Migrate existing dbt Core and Runkeel projects into full DanaFlow manifests (complete with declarative contracts and governed metrics), deploy in one click on Render, and verify every production invariant locally:
+
+```bash
+# 1. Import dbt target/manifest.json into assets, sources, [contract.*], and [metric.*]
+./bin/danaflow import dbt path/to/target/manifest.json --dialect duckdb --write --report
+
+# 2. Import Runkeel keel.toml into assets, cron schedules, env vars, and keels
+./bin/danaflow import runkeel path/to/keel.toml --write --report
+
+# 3. Scaffold a production Render Blueprint + verify deployment readiness end to end
+./bin/danaflow init --render --write
+./bin/danaflow smoke examples/academy-lake/danaflow.toml --port 18108
+```
+
+- **Rich `dbt` Migration (`danaflow import dbt`):** Supports `--dialect <sqlite|postgres|duckdb>`, `--db-name`, `--db-uri`, `--name`, `--output`, `--write`, and `--report`. Maps dbt models, snapshots, and seeds into `[asset.*]`, dbt sources into `[source.*]`, schema tests (`not_null`, `unique`, `accepted_values`) into blocking `[contract.*]` specs, Semantic Layer metrics into `[metric.*]` allowlists, and surfaces Jinja (`{{ ref(...) }}` / `{{ source(...) }}`) warnings clearly.
+- **Rich `runkeel` Migration (`danaflow import runkeel`):** Translates Runkeel tasks, DAG dependencies, `[env]`/`[vars]`, cron triggers into `[schedule.*]`, and `sqlkeel`/`auditkeel`/`driftkeel`/`evalkeel`/`scorekeel` commands into native Keel assets.
+- **Hardened Render Blueprint & Container (`render.yaml`, `Dockerfile`, `danaflow init --render`):** Provisions managed PostgreSQL (`danaflow-warehouse`), persistent `/var/data` disk for MoDB (`danaflow.modb`), non-root container execution (`USER danaflow`) with pre-baked `uv` + DuckDB venv, `ARVO_SECRET_KEY` (`>= 32`-byte SHA-256 key derivation), auto-generated `DANAFLOW_API_TOKEN`, S3/R2 lakehouse and Copilot LLM env vars, and fail-closed `DANAFLOW_AUTH=required` startup checks (`auth-check`).
+- **8-Check Production Smoke Suite (`danaflow smoke`):** Exercises fail-closed missing/short secret rejection, Render key acceptance, `/health`, unauthenticated `401`/`303` blocking, Bearer API + `33`-tool/`7`-resource MCP + ledger verification, `POST /login` + `X-XSRF-TOKEN` CSRF enforcement (`403` vs `200`), and MoDB/session persistence across server restarts inside an isolated temp project copy.

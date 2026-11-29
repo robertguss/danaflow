@@ -12,6 +12,7 @@ use Engine.Contracts
 use Engine.Copilot
 use Engine.Dag
 use Engine.Executor
+use Engine.Importer
 use Engine.Ingest
 use Engine.Metrics
 use Engine.Runner
@@ -165,6 +166,277 @@ fn manifest_for_cli(env: Env, raw_args: List(Text)) : Text
   case m_opt
     Some(p): p
     None: Runner.manifest_path(env)
+  end
+end
+
+fn run_init_cmd(raw: List(Text), files: Files, console: Console) : Int
+  pname = flag_val(raw, "--name") or "danaflow-project"
+  if raw.contains?("--ci")
+    wf_yaml = CiDiff.github_actions_workflow_yaml(pname)
+    if raw.contains?("--write")
+      _mk = files.make_folder(".github")
+      _mk2 = files.make_folder(".github/workflows")
+      wf_path = ".github/workflows/danaflow-pr-diff.yml"
+      return case files.write_text(wf_path, wf_yaml)
+        Ok(_):
+          console.print("Wrote #{wf_path}")
+          0
+        Error(fe):
+          console.error("failed writing #{wf_path}: #{fe}")
+          2
+      end
+    end
+    console.print(wf_yaml)
+    return 0
+  end
+  if raw.contains?("--render")
+    bp_yaml = Importer.render_blueprint_yaml(pname)
+    if raw.contains?("--write")
+      return case files.write_text("render.yaml", bp_yaml)
+        Ok(_):
+          console.print("Wrote render.yaml")
+          0
+        Error(fe):
+          console.error("failed writing render.yaml: #{fe}")
+          2
+      end
+    end
+    console.print(bp_yaml)
+    return 0
+  end
+  toml_out = Config.scan_project_toml(files.read_only, pname)
+  if raw.contains?("--write")
+    return case files.write_text("danaflow.toml", toml_out)
+      Ok(_):
+        console.print("Wrote danaflow.toml")
+        0
+      Error(fe):
+        console.error("failed writing danaflow.toml: #{fe}")
+        2
+    end
+  end
+  console.print(toml_out)
+  0
+end
+
+fn run_import_cmd(raw: List(Text), files: Files, console: Console) : Int
+  var pos = []
+  var idx = 1
+  while idx < raw.size
+    tok = (raw.get(idx) or "").trim
+    if ["--dialect", "--db-name", "--db-uri", "--name", "--output"].contains?(tok)
+      idx += 2
+    else if tok.starts_with?("-")
+      idx += 1
+    else
+      if not tok.empty?
+        pos = pos.append(tok)
+      end
+      idx += 1
+    end
+  end
+  kind = (pos.get(0) or "").trim.ascii_lowercase
+  src_path = (pos.get(1) or "").trim
+  if kind.empty? or src_path.empty?
+    console.error(
+      "usage: import runkeel|dbt <PATH> [--dialect auto|postgres|duckdb|sqlite] [--db-name NAME] [--db-uri URI] [--name PROJECT] [--write] [--output FILE] [--report]"
+    )
+    return 2
+  end
+  raw_txt = case files.read_only.read_text(src_path)
+    Ok(t): t
+    Error(fe):
+      console.error("failed reading #{src_path}: #{fe}")
+      return 2
+  end
+  dial_opt = (flag_val(raw, "--dialect") or "auto").trim.ascii_lowercase
+  def_opts = Importer.default_import_options(dial_opt)
+  opts = Importer.ImportOptions(
+    dialect: dial_opt,
+    project_name: flag_val(raw, "--name"),
+    db_name: flag_val(raw, "--db-name") or def_opts.db_name,
+    db_uri: flag_val(raw, "--db-uri"),
+    include_env_scaffold: not raw.contains?("--no-env")
+  )
+  conv_res = if kind == "runkeel"
+    Importer.import_runkeel_toml_rich(raw_txt, opts)
+  else if kind == "dbt"
+    Importer.import_dbt_manifest_rich(raw_txt, opts)
+  else
+    console.error("unknown import source '#{kind}' (expected runkeel or dbt)")
+    return 2
+  end
+  case conv_res
+    Error(ie):
+      console.error(ie)
+      1
+    Ok(rep):
+      out_path_opt = case flag_val(raw, "--output")
+        Some(p) if not p.trim.empty?: Some(p.trim)
+        Some(_) | None:
+          if raw.contains?("--write"): Some("danaflow.toml") else: None
+      end
+      case out_path_opt
+        Some(out_p):
+          segs = out_p.split("/")
+          if segs.size > 1
+            parent_dir = segs.take(segs.size - 1).join("/")
+            if not parent_dir.empty?
+              _mk = files.make_folder(parent_dir)
+            end
+          end
+          case files.write_text(out_p, rep.toml)
+            Error(fe):
+              console.error("failed writing #{out_p}: #{fe}")
+              2
+            Ok(_):
+              summary_j = Json.Object({
+                "ok": Json.Boolean(true),
+                "output_path": Json.String(out_p),
+                "source_kind": Json.String(rep.source_kind),
+                "project_name": Json.String(rep.project_name),
+                "dialect": Json.String(rep.dialect),
+                "assets_imported": Json.int(rep.assets_imported),
+                "sources_imported": Json.int(rep.sources_imported),
+                "contracts_imported": Json.int(rep.contracts_imported),
+                "metrics_imported": Json.int(rep.metrics_imported),
+                "schedules_imported": Json.int(rep.schedules_imported),
+                "jinja_warnings": rep.jinja_warnings.to_json,
+                "notes": rep.notes.to_json
+              })
+              console.print(summary_j.pretty)
+              0
+          end
+        None:
+          if raw.contains?("--report")
+            console.print(rep.to_json.pretty)
+          else
+            console.print(rep.toml)
+          end
+          0
+      end
+  end
+end
+
+fn run_export_cmd(
+  raw: List(Text),
+  files: Files,
+  cmd: Command,
+  net: Network,
+  env: Env,
+  console: Console
+) : Int
+  e = eff_env(env, raw)
+  var asset_opt = case flag_val(raw, "--asset")
+    Some(s) if not s.trim.empty?: Some(s.trim)
+    Some(_) | None: None
+  end
+  var e_idx = 1
+  while e_idx < raw.size
+    tok = (raw.get(e_idx) or "").trim
+    if [
+      "--manifest",
+      "--env",
+      "--venv",
+      "--to",
+      "--output",
+      "--partition-by",
+      "--compression",
+      "--asset"
+    ].contains?(tok)
+      e_idx += 2
+    else if tok.starts_with?("-") or tok.ends_with?(".toml")
+      e_idx += 1
+    else
+      if asset_opt is None and not tok.empty?
+        asset_opt = Some(tok)
+      end
+      e_idx += 1
+    end
+  end
+  asset_k = case asset_opt
+    Some(v): v
+    None:
+      console.error(
+        "usage: danaflow export <ASSET> [MANIFEST] [--to PATH_OR_S3] [--partition-by c1,c2] [--compression zstd] [--venv NAME]"
+      )
+      return 2
+  end
+  out_opt = case flag_val(raw, "--to")
+    Some(v) if not v.trim.empty?: Some(v.trim)
+    Some(_) | None:
+      case flag_val(raw, "--output")
+        Some(v2) if not v2.trim.empty?: Some(v2.trim)
+        Some(_) | None: None
+      end
+  end
+  part_by = flag_vals(raw, "--partition-by")
+  comp_opt = flag_val(raw, "--compression")
+  venv_opt = flag_val(raw, "--venv")
+  case Runner.export_asset_parquet(
+    files.read_only,
+    cmd,
+    net,
+    e,
+    asset_k,
+    out_opt,
+    part_by,
+    comp_opt,
+    venv_opt
+  )
+    Error(ee):
+      console.error("export failed: #{ee}")
+      1
+    Ok(rep):
+      console.print(rep.pretty)
+      0
+  end
+end
+
+fn run_parquet_cmd(
+  raw: List(Text),
+  files: Files,
+  cmd: Command,
+  net: Network,
+  env: Env,
+  console: Console
+) : Int
+  e = eff_env(env, raw)
+  var path_opt = case flag_val(raw, "--path")
+    Some(s) if not s.trim.empty?: Some(s.trim)
+    Some(_) | None: None
+  end
+  var p_idx = 1
+  while p_idx < raw.size
+    tok = (raw.get(p_idx) or "").trim
+    if ["--manifest", "--env", "--limit", "--path"].contains?(tok)
+      p_idx += 2
+    else if tok.starts_with?("-") or tok.ends_with?(".toml")
+      p_idx += 1
+    else
+      if path_opt is None and not tok.empty?
+        path_opt = Some(tok)
+      end
+      p_idx += 1
+    end
+  end
+  pq_path = case path_opt
+    Some(v): v
+    None:
+      console.error("usage: danaflow parquet <PATH_OR_GLOB_OR_S3> [--limit N]")
+      return 2
+  end
+  lim = case flag_val(raw, "--limit")
+    Some(ls): ls.trim.to_int or 10
+    None: 10
+  end
+  case Runner.inspect_parquet_path(files.read_only, cmd, net, e, pq_path, lim)
+    Error(pe):
+      console.error("parquet inspect failed: #{pe}")
+      1
+    Ok(rep):
+      console.print(rep.pretty)
+      0
   end
 end
 
@@ -412,74 +684,11 @@ fn main(
   end
 
   if sub == "init"
-    pname = flag_val(raw, "--name") or "danaflow-project"
-    if raw.contains?("--ci")
-      wf_yaml = CiDiff.github_actions_workflow_yaml(pname)
-      c = if raw.contains?("--write")
-        _mk = files.make_folder(".github")
-        _mk2 = files.make_folder(".github/workflows")
-        wf_path = ".github/workflows/danaflow-pr-diff.yml"
-        case files.write_text(wf_path, wf_yaml)
-          Ok(_):
-            console.print("Wrote #{wf_path}")
-            0
-          Error(fe):
-            console.error("failed writing #{wf_path}: #{fe}")
-            2
-        end
-      else
-        console.print(wf_yaml)
-        0
-      end
-      return c
-    end
-    toml_out = Config.scan_project_toml(files.read_only, pname)
-    c = if raw.contains?("--write")
-      case files.write_text("danaflow.toml", toml_out)
-        Ok(_):
-          console.print("Wrote danaflow.toml")
-          0
-        Error(fe):
-          console.error("failed writing danaflow.toml: #{fe}")
-          2
-      end
-    else
-      console.print(toml_out)
-      0
-    end
-    return c
+    return run_init_cmd(raw, files, console)
   end
 
   if sub == "import"
-    kind = (raw.get(1) or "").trim
-    src_path = (raw.get(2) or "").trim
-    if src_path.empty?
-      console.error("usage: import runkeel|dbt <PATH>")
-      return 2
-    end
-    raw_txt = case files.read_only.read_text(src_path)
-      Ok(t): t
-      Error(fe):
-        console.error("failed reading #{src_path}: #{fe}")
-        return 2
-    end
-    conv_res = if kind == "runkeel"
-      Config.import_runkeel_toml(raw_txt)
-    else if kind == "dbt"
-      Config.import_dbt_manifest(raw_txt)
-    else
-      console.error("unknown import source '#{kind}' (expected runkeel or dbt)")
-      return 2
-    end
-    c = case conv_res
-      Ok(toml_txt):
-        console.print(toml_txt)
-        0
-      Error(ce):
-        console.error(Config.config_err_text(ce))
-        1
-    end
-    return c
+    return run_import_cmd(raw, files, console)
   end
 
   if sub == "seed-sync"
@@ -968,113 +1177,11 @@ fn main(
   end
 
   if sub == "export"
-    e = eff_env(env, raw)
-    var asset_opt = case flag_val(raw, "--asset")
-      Some(s) if not s.trim.empty?: Some(s.trim)
-      Some(_) | None: None
-    end
-    var e_idx = 1
-    while e_idx < raw.size
-      tok = (raw.get(e_idx) or "").trim
-      if [
-        "--manifest",
-        "--env",
-        "--venv",
-        "--to",
-        "--output",
-        "--partition-by",
-        "--compression",
-        "--asset"
-      ].contains?(tok)
-        e_idx += 2
-      else if tok.starts_with?("-") or tok.ends_with?(".toml")
-        e_idx += 1
-      else
-        if asset_opt is None and not tok.empty?
-          asset_opt = Some(tok)
-        end
-        e_idx += 1
-      end
-    end
-    asset_k = case asset_opt
-      Some(v): v
-      None:
-        console.error(
-          "usage: danaflow export <ASSET> [MANIFEST] [--to PATH_OR_S3] [--partition-by c1,c2] [--compression zstd] [--venv NAME]"
-        )
-        return 2
-    end
-    out_opt = case flag_val(raw, "--to")
-      Some(v) if not v.trim.empty?: Some(v.trim)
-      Some(_) | None:
-        case flag_val(raw, "--output")
-          Some(v2) if not v2.trim.empty?: Some(v2.trim)
-          Some(_) | None: None
-        end
-    end
-    part_by = flag_vals(raw, "--partition-by")
-    comp_opt = flag_val(raw, "--compression")
-    venv_opt = flag_val(raw, "--venv")
-    c = case Runner.export_asset_parquet(
-      files.read_only,
-      cmd,
-      net,
-      e,
-      asset_k,
-      out_opt,
-      part_by,
-      comp_opt,
-      venv_opt
-    )
-      Error(ee):
-        console.error("export failed: #{ee}")
-        1
-      Ok(rep):
-        console.print(rep.pretty)
-        0
-    end
-    return c
+    return run_export_cmd(raw, files, cmd, net, env, console)
   end
 
   if sub == "parquet"
-    e = eff_env(env, raw)
-    var path_opt = case flag_val(raw, "--path")
-      Some(s) if not s.trim.empty?: Some(s.trim)
-      Some(_) | None: None
-    end
-    var p_idx = 1
-    while p_idx < raw.size
-      tok = (raw.get(p_idx) or "").trim
-      if ["--manifest", "--env", "--limit", "--path"].contains?(tok)
-        p_idx += 2
-      else if tok.starts_with?("-") or tok.ends_with?(".toml")
-        p_idx += 1
-      else
-        if path_opt is None and not tok.empty?
-          path_opt = Some(tok)
-        end
-        p_idx += 1
-      end
-    end
-    pq_path = case path_opt
-      Some(v): v
-      None:
-        console.error("usage: danaflow parquet <PATH_OR_GLOB_OR_S3> [--limit N]")
-        return 2
-    end
-    lim = case flag_val(raw, "--limit")
-      Some(ls): ls.trim.to_int or 10
-      None: 10
-    end
-    c = case Runner.inspect_parquet_path(files.read_only, cmd, net, e, pq_path, lim)
-      Error(pe):
-        console.error("parquet inspect failed: #{pe}")
-        1
-      Ok(rep):
-        console.print(rep.pretty)
-        0
-    end
-    return c
+    return run_parquet_cmd(raw, files, cmd, net, env, console)
   end
 
   if sub == "ci-diff"
@@ -1832,4 +1939,58 @@ test "DanaFlow contracts, Inertia pages, background wave worker, Stage World pro
     c_pq
   ) == 0
   assert (c_pq.printed.first or "").contains?("\"row_count\": 25")
+
+  # 12. Upgraded dbt / runkeel Importers (--report, --write) & Render Blueprint (`init --render`)
+  c_ren = Console.fake()
+  assert main(
+    Args.of(["init", "--render", "--name", "academy-prod"]),
+    f_empty,
+    cmd_empty,
+    net_empty,
+    clk0,
+    rng0,
+    Env.of({}),
+    c_ren
+  ) == 0
+  ren_out = c_ren.printed.first or ""
+  assert ren_out.contains?("academy_prod-warehouse")
+  assert ren_out.contains?("DANAFLOW_AUTH")
+
+  f_imp = Files.in_memory({
+    "target/manifest.json": "{\"metadata\":{\"project_name\":\"demo_dbt\",\"adapter_type\":\"duckdb\"},\"nodes\":{\"model.demo_dbt.stg_users\":{\"resource_type\":\"model\",\"name\":\"stg_users\",\"original_file_path\":\"models/stg.sql\",\"config\":{\"materialized\":\"table\"},\"columns\":{\"id\":{\"data_type\":\"varchar\"}}},\"test.demo_dbt.nn_id\":{\"resource_type\":\"test\",\"attached_node\":\"model.demo_dbt.stg_users\",\"column_name\":\"id\",\"depends_on\":{\"nodes\":[\"model.demo_dbt.stg_users\"]},\"test_metadata\":{\"name\":\"not_null\",\"kwargs\":{\"column_name\":\"id\"}}}},\"semantic_models\":[{\"name\":\"users_sm\",\"depends_on\":{\"nodes\":[\"model.demo_dbt.stg_users\"]},\"measures\":[{\"name\":\"user_cnt\",\"agg\":\"count\",\"expr\":\"id\"}]}],\"metrics\":[{\"name\":\"total_users\",\"label\":\"Total Users\",\"type\":\"simple\",\"type_params\":{\"measure\":{\"name\":\"user_cnt\"}}}]}",
+    "runkeel.toml": "[pipeline]\nname=\"rk_demo\"\n[step.ingest]\ncmd=\"fetchkeel --source sis\"\nretries=2\n"
+  })
+  c_dbt = Console.fake()
+  assert main(
+    Args.of(["import", "dbt", "target/manifest.json", "--report"]),
+    f_imp,
+    cmd_empty,
+    net_empty,
+    clk0,
+    rng0,
+    Env.of({}),
+    c_dbt
+  ) == 0
+  dbt_out = c_dbt.printed.first or ""
+  assert dbt_out.contains?("\"contracts_imported\": 1")
+  assert dbt_out.contains?("\"metrics_imported\": 1")
+  assert dbt_out.contains?("\"dialect\": \"duckdb\"")
+
+  c_rk = Console.fake()
+  assert main(
+    Args.of(["import", "runkeel", "runkeel.toml", "--write", "--output", "out/danaflow.toml"]),
+    f_imp,
+    cmd_empty,
+    net_empty,
+    clk0,
+    rng0,
+    Env.of({}),
+    c_rk
+  ) == 0
+  assert (c_rk.printed.first or "").contains?("\"assets_imported\": 1")
+  rk_written = case f_imp.read_only.read_text("out/danaflow.toml")
+    Ok(t): t
+    Error(_): ""
+  end
+  assert rk_written.contains?("keel = \"fetchkeel\"")
 end
