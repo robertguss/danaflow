@@ -1,0 +1,104 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  backend:
+    name: Backend Tests, Smoke & DuckDB E2E
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v6
+
+      - name: Cache DanaFlow toolchain
+        id: cache-toolchain
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/danaflow-toolchain
+          key: danaflow-toolchain-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/install-toolchain.sh') }}
+
+      - name: Install SHA-verified toolchain
+        if: steps.cache-toolchain.outputs.cache-hit != 'true'
+        run: |
+          chmod +x scripts/install-toolchain.sh
+          ./scripts/install-toolchain.sh \
+            --bin-dir "${{ runner.temp }}/danaflow-toolchain/bin" \
+            --venv-dir "${{ runner.temp }}/danaflow-toolchain/venv" \
+            --verify
+
+      - name: Expose toolchain on PATH
+        run: |
+          echo "${{ runner.temp }}/danaflow-toolchain/bin" >> "$GITHUB_PATH"
+          echo "${{ runner.temp }}/danaflow-toolchain/venv/bin" >> "$GITHUB_PATH"
+          echo "MO=${{ runner.temp }}/danaflow-toolchain/bin/mo" >> "$GITHUB_ENV"
+          echo "DANA=${{ runner.temp }}/danaflow-toolchain/bin/dana" >> "$GITHUB_ENV"
+
+      - name: Bootstrap pinned Mo dependencies
+        run: |
+          chmod +x scripts/bootstrap-deps.sh
+          ./scripts/bootstrap-deps.sh --verify
+
+      - name: Run Mo test suite
+        run: mo test main.mo
+
+      - name: Run production deployment smoke suite
+        run: ./bin/danaflow smoke examples/academy-lake/danaflow.toml --port 18108
+
+      - name: Run DuckDB & Parquet lakehouse E2E
+        run: |
+          E2E_DIR="${{ runner.temp }}/duckdb-e2e"
+          rm -rf "$E2E_DIR"
+          cp -r examples/duckdb-lakehouse "$E2E_DIR"
+          (
+            cd "$E2E_DIR"
+            "$GITHUB_WORKSPACE/bin/danaflow" doctor danaflow.toml
+            "$GITHUB_WORKSPACE/bin/danaflow" materialize danaflow.toml
+            "$GITHUB_WORKSPACE/bin/danaflow" verify --contract mart_scores_sla danaflow.toml --json
+            "$GITHUB_WORKSPACE/bin/danaflow" query avg_score --by department --json danaflow.toml
+          )
+          rm -rf "$E2E_DIR"
+
+  frontend:
+    name: Frontend Tests & Vite Build
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install, test & build frontend
+        working-directory: frontend
+        run: |
+          npm ci
+          npm test
+          npm run build
+
+  docker-smoke:
+    name: Turnkey Docker Image Smoke Suite
+    runs-on: ubuntu-24.04
+    needs: [backend, frontend]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build Docker image & run container smoke suite
+        run: |
+          chmod +x scripts/docker-smoke.sh
+          ./scripts/docker-smoke.sh

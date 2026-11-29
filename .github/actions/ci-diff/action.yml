@@ -1,0 +1,183 @@
+name: 'DanaFlow PR Data Impact & Metric Diff'
+description: 'Run danaflow ci-diff against a Virtual Data Environment and optionally post an idempotent PR impact comment.'
+
+inputs:
+  manifest:
+    description: 'Path to danaflow.toml relative to working-directory.'
+    required: false
+    default: 'danaflow.toml'
+  base:
+    description: 'Base Virtual Env name (e.g. prod).'
+    required: false
+    default: 'prod'
+  head:
+    description: 'Head Virtual Env name for the PR diff (e.g. pr_stage).'
+    required: false
+    default: 'pr_stage'
+  select:
+    description: 'Optional comma- or newline-separated selector expressions (e.g. stg_students+).'
+    required: false
+    default: ''
+  git-diff:
+    description: 'Optional git base ref for automatic changed-file asset selection (e.g. origin/main).'
+    required: false
+    default: ''
+  stale:
+    description: 'Select stale assets only (true/false).'
+    required: false
+    default: 'false'
+  all-metrics:
+    description: 'Evaluate all governed metrics, not just affected metrics (true/false).'
+    required: false
+    default: 'false'
+  fail-on-breaking:
+    description: 'Exit non-zero if breaking contract or FERPA privacy regressions occur (true/false).'
+    required: false
+    default: 'true'
+  post-pr:
+    description: 'Create/update an idempotent comment on the pull request (true/false).'
+    required: false
+    default: 'true'
+  pr-number:
+    description: 'Pull request number override (defaults to github.event.pull_request.number).'
+    required: false
+    default: ''
+  repo:
+    description: 'GitHub owner/repo override (defaults to github.repository).'
+    required: false
+    default: ''
+  danaflow-ref:
+    description: 'Git ref of robertguss/danaflow to install and run.'
+    required: false
+    default: 'main'
+  working-directory:
+    description: 'Project directory containing the DanaFlow manifest.'
+    required: false
+    default: '.'
+  github-token:
+    description: 'GitHub token for PR comment upsert when post-pr is true.'
+    required: false
+    default: ${{ github.token }}
+
+outputs:
+  exit-code:
+    description: 'Exit code returned by danaflow ci-diff.'
+    value: ${{ steps.run-ci-diff.outputs.exit_code }}
+  report-path:
+    description: 'Path to the generated Markdown impact report.'
+    value: ${{ steps.run-ci-diff.outputs.report_path }}
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Checkout DanaFlow runtime
+      uses: actions/checkout@v4
+      with:
+        repository: robertguss/danaflow
+        ref: ${{ inputs.danaflow-ref }}
+        path: ${{ runner.temp }}/danaflow-src
+
+    - name: Install uv
+      uses: astral-sh/setup-uv@v6
+
+    - name: Cache DanaFlow toolchain
+      id: cache-toolchain
+      uses: actions/cache@v4
+      with:
+        path: ${{ runner.temp }}/danaflow-toolchain
+        key: danaflow-ci-diff-toolchain-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles(format('{0}/danaflow-src/scripts/install-toolchain.sh', runner.temp)) }}
+
+    - name: Install SHA-verified DanaFlow toolchain
+      if: steps.cache-toolchain.outputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        chmod +x "${{ runner.temp }}/danaflow-src/scripts/install-toolchain.sh"
+        "${{ runner.temp }}/danaflow-src/scripts/install-toolchain.sh" \
+          --bin-dir "${{ runner.temp }}/danaflow-toolchain/bin" \
+          --venv-dir "${{ runner.temp }}/danaflow-toolchain/venv" \
+          --verify
+
+    - name: Bootstrap pinned Mo dependencies for DanaFlow
+      shell: bash
+      run: |
+        chmod +x "${{ runner.temp }}/danaflow-src/scripts/bootstrap-deps.sh"
+        "${{ runner.temp }}/danaflow-src/scripts/bootstrap-deps.sh" --verify
+
+    - name: Run danaflow ci-diff
+      id: run-ci-diff
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        GITHUB_TOKEN: ${{ inputs.github-token }}
+        INPUT_MANIFEST: ${{ inputs.manifest }}
+        INPUT_BASE: ${{ inputs.base }}
+        INPUT_HEAD: ${{ inputs.head }}
+        INPUT_SELECT: ${{ inputs.select }}
+        INPUT_GIT_DIFF: ${{ inputs.git-diff }}
+        INPUT_STALE: ${{ inputs.stale }}
+        INPUT_ALL_METRICS: ${{ inputs.all-metrics }}
+        INPUT_FAIL_ON_BREAKING: ${{ inputs.fail-on-breaking }}
+        INPUT_POST_PR: ${{ inputs.post-pr }}
+        INPUT_PR_NUMBER: ${{ inputs.pr-number || github.event.pull_request.number }}
+        INPUT_REPO: ${{ inputs.repo || github.repository }}
+      run: |
+        set -euo pipefail
+        export DANAFLOW_ROOT="${{ runner.temp }}/danaflow-src"
+        export PATH="${{ runner.temp }}/danaflow-toolchain/bin:${{ runner.temp }}/danaflow-toolchain/venv/bin:$PATH"
+        export MO="${{ runner.temp }}/danaflow-toolchain/bin/mo"
+        export DANA="${{ runner.temp }}/danaflow-toolchain/bin/dana"
+
+        REPORT_FILE="${{ runner.temp }}/danaflow-ci-diff.md"
+        ARGS=(
+          ci-diff
+          "$INPUT_MANIFEST"
+          --base "$INPUT_BASE"
+          --head "$INPUT_HEAD"
+          --markdown
+        )
+
+        if [[ -n "$INPUT_SELECT" ]]; then
+          normalized_select="${INPUT_SELECT//$'\n'/,}"
+          IFS=',' read -r -a selectors <<< "$normalized_select"
+          for sel in "${selectors[@]}"; do
+            trimmed="$(echo "$sel" | xargs)"
+            if [[ -n "$trimmed" ]]; then
+              ARGS+=(--select "$trimmed")
+            fi
+          done
+        fi
+
+        if [[ -n "$INPUT_GIT_DIFF" ]]; then
+          ARGS+=(--git-diff "$INPUT_GIT_DIFF")
+        fi
+        if [[ "$INPUT_STALE" == "true" ]]; then
+          ARGS+=(--stale)
+        fi
+        if [[ "$INPUT_ALL_METRICS" == "true" ]]; then
+          ARGS+=(--all-metrics)
+        fi
+        if [[ "$INPUT_FAIL_ON_BREAKING" == "true" ]]; then
+          ARGS+=(--fail-on-breaking)
+        fi
+        if [[ "$INPUT_POST_PR" == "true" && -n "$INPUT_PR_NUMBER" ]]; then
+          ARGS+=(--github-pr "$INPUT_PR_NUMBER")
+          if [[ -n "$INPUT_REPO" ]]; then
+            ARGS+=(--repo "$INPUT_REPO")
+          fi
+        fi
+
+        set +e
+        "$DANAFLOW_ROOT/bin/danaflow" "${ARGS[@]}" | tee "$REPORT_FILE"
+        RC=${PIPESTATUS[0]}
+        set -e
+
+        {
+          echo "exit_code=$RC"
+          echo "report_path=$REPORT_FILE"
+        } >> "$GITHUB_OUTPUT"
+
+        if [[ -s "$REPORT_FILE" && -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
+          cat "$REPORT_FILE" >> "$GITHUB_STEP_SUMMARY"
+        fi
+
+        exit "$RC"

@@ -229,6 +229,13 @@ run_server_cmd() {
   local pass_manifest="${manifest_arg:-${DANAFLOW_MANIFEST:-danaflow.toml}}"
   resolve_manifest_and_dir --manifest "$pass_manifest"
 
+  if [[ -n "${DANAFLOW_DB_PATH:-}" && "$DANAFLOW_DB_PATH" == "$RESOLVED_PROJECT_DIR/"* ]]; then
+    export DANAFLOW_DB_PATH="${DANAFLOW_DB_PATH#"$RESOLVED_PROJECT_DIR/"}"
+  fi
+  if [[ -n "${DANAFLOW_SESSIONS_DB_PATH:-}" && "$DANAFLOW_SESSIONS_DB_PATH" == "$RESOLVED_PROJECT_DIR/"* ]]; then
+    export DANAFLOW_SESSIONS_DB_PATH="${DANAFLOW_SESSIONS_DB_PATH#"$RESOLVED_PROJECT_DIR/"}"
+  fi
+
   export DANAFLOW_BIND="$bind_host"
   export MO_SERVE_BIND="$bind_host"
   export DANAFLOW_ENV="$env_name"

@@ -24,7 +24,9 @@ services:
       - key: DANAFLOW_ENV
         value: "prod"
       - key: DANAFLOW_DB_PATH
-        value: /var/data/danaflow.modb
+        value: .danaflow/danaflow.modb
+      - key: DANAFLOW_SESSIONS_DB_PATH
+        value: .danaflow/danaflow_sessions.modb
       - key: DANAFLOW_MANIFEST
         value: /var/data/project/danaflow.toml
       - key: ARVO_SECRET_KEY

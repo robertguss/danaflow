@@ -1,0 +1,15 @@
+.git
+.github
+.danaflow
+.deps
+.arvo
+frontend/node_modules
+frontend/dist
+public
+*.modb
+*.modb-lock
+__pycache__
+*.pyc
+*.pyo
+.DS_Store
+tmp

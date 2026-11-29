@@ -201,3 +201,34 @@ Migrate existing dbt Core and Runkeel projects into full DanaFlow manifests (com
 - **Rich `runkeel` Migration (`danaflow import runkeel`):** Translates Runkeel tasks, DAG dependencies, `[env]`/`[vars]`, cron triggers into `[schedule.*]`, and `sqlkeel`/`auditkeel`/`driftkeel`/`evalkeel`/`scorekeel` commands into native Keel assets.
 - **Hardened Render Blueprint & Container (`render.yaml`, `Dockerfile`, `danaflow init --render`):** Provisions managed PostgreSQL (`danaflow-warehouse`), persistent `/var/data` disk for MoDB (`danaflow.modb`), non-root container execution (`USER danaflow`) with pre-baked `uv` + DuckDB venv, `ARVO_SECRET_KEY` (`>= 32`-byte SHA-256 key derivation), auto-generated `DANAFLOW_API_TOKEN`, S3/R2 lakehouse and Copilot LLM env vars, and fail-closed `DANAFLOW_AUTH=required` startup checks (`auth-check`).
 - **8-Check Production Smoke Suite (`danaflow smoke`):** Exercises fail-closed missing/short secret rejection, Render key acceptance, `/health`, unauthenticated `401`/`303` blocking, Bearer API + `33`-tool/`7`-resource MCP + ledger verification, `POST /login` + `X-XSRF-TOKEN` CSRF enforcement (`403` vs `200`), and MoDB/session persistence across server restarts inside an isolated temp project copy.
+
+## Portable Dev Setup, Turnkey Container & GitHub Actions (`CI`, `GHCR`, `ci-diff`)
+
+Run DanaFlow cleanly on any fresh checkout or CI runner using pinned Mo package dependencies and SHA-256 verified release binaries:
+
+```bash
+# 1. Fetch pinned public Mo dependencies (arvo, modb, danabook) into .deps/
+./scripts/bootstrap-deps.sh --verify
+
+# 2. Install SHA-256 verified mo (v0.4.1), dana (v0.7.3), duckdb, and Keel wheels
+sudo ./scripts/install-toolchain.sh --bin-dir /usr/local/bin --venv-dir /opt/danaflow-venv --verify
+
+# 3. Build & verify the turnkey Ubuntu 24.04 Docker container + persistent /var/data restart
+./scripts/docker-smoke.sh
+```
+
+- **Portable Mo Package Graph ([mo.toml](mo.toml), [scripts/bootstrap-deps.sh](scripts/bootstrap-deps.sh)):** Uses relative `.deps/*` paths instead of machine-specific directories and pins exact public commits for `arvo`, `modb`, and `danabook`.
+- **Turnkey Ubuntu 24.04 Container ([Dockerfile](Dockerfile), [bin/danaflow-entrypoint.sh](bin/danaflow-entrypoint.sh)):** Multi-stage build compiling the Vite/React frontend alongside SHA-256 verified `mo` (`v0.4.1`), `dana` (`v0.7.3`), `duckdb`, and all 6 Keel wheels (`sqlkeel`, `auditkeel`, `driftkeel`, `evalkeel`, `scorekeel`, `fetchkeel`). Runs non-root as `USER danaflow`, auto-bootstraps an empty `/var/data/project` disk from `examples/academy-lake` on first boot, and keeps `.danaflow/danaflow.modb` + `.danaflow/danaflow_sessions.modb` durable across restarts (`ghcr.io/robertguss/danaflow:latest`).
+- **CI/CD Pipelines ([.github/workflows/ci.yml](.github/workflows/ci.yml), [.github/workflows/release-container.yml](.github/workflows/release-container.yml)):** Runs backend Mo tests, HTTP/CSRF smoke checks, DuckDB/Parquet E2E, Vitest + Vite builds, and Docker volume-persistence smoke checks on every push/PR, and publishes multi-tagged images (`latest`, `sha-*`, `v*`) to `ghcr.io`.
+- **Reusable PR Data Impact Action ([.github/actions/ci-diff/action.yml](.github/actions/ci-diff/action.yml)):** Drop-in composite GitHub Action for downstream repositories:
+
+```yaml
+- uses: robertguss/danaflow/.github/actions/ci-diff@main
+  with:
+    manifest: danaflow.toml
+    base: prod
+    head: pr_stage
+    select: stg_students+
+    fail-on-breaking: true
+    post-pr: true
+```
