@@ -1,5 +1,5 @@
 ## Streamable HTTP MCP (2025-03-26) control-plane server built on `Arvo.Mcp`.
-## Exposes 24 inspection/planning/ingestion/metrics/stage/execution tools and 6 resources with live SSE sync.
+## Exposes 25 inspection/planning/ingestion/metrics/ci-diff/stage/execution tools and 6 resources with live SSE sync.
 module Mcp.Server
 expose server_info,
 tool_defs,
@@ -11,6 +11,7 @@ use Arvo.Live
 use Arvo.Mcp
 use Auth.Guard
 use Command
+use Engine.CiDiff
 use Engine.Dag
 use Engine.Executor
 use Engine.Ingest
@@ -304,6 +305,23 @@ fn tool_defs() : List(Mcp.ToolDef)
         ["source_key"]
       ),
       read_only?: true
+    ),
+    Mcp.ToolDef(
+      name: "danaflow_ci_diff",
+      description: "Run isolated PR data impact & governed semantic metric KPI diff between base_env (prod) and head_env (e.g. pr_42), detecting breaking schema removals and FERPA k-anonymity regressions.",
+      input_schema: Mcp.object_schema(
+        {
+          "base_env": str_prop("Baseline virtual environment (default prod)"),
+          "head_env": str_prop("Isolated candidate PR virtual environment (default pr_stage)"),
+          "selectors": str_array_prop("Asset selectors (e.g. stg_enrollments+)"),
+          "git_diff": str_prop("Optional git base ref for changed-file discovery (e.g. origin/main)"),
+          "stale_only": bool_prop("Only include stale assets when selectors omitted"),
+          "all_metrics": bool_prop("Evaluate all metrics in manifest even if asset not selected"),
+          "fail_on_breaking": bool_prop("Mark status=fail on removed columns or FERPA regressions")
+        },
+        []
+      ),
+      read_only?: false
     )
   ]
 end
@@ -1050,6 +1068,29 @@ fn handle_mcp(
           Ok(qdata):
             cnt = (qdata.list_at("rows") or []).size
             Mcp.tool_ok(rpc_id, "Found #{cnt} quarantined row(s) for source '#{sk}'.", Some(qdata))
+        end
+      else if name == "danaflow_ci_diff"
+        opts = CiDiff.CiDiffOptions(
+          base_env: (args.text_at("base_env") or "prod").trim,
+          head_env: (args.text_at("head_env") or "pr_stage").trim,
+          selectors: str_list_arg(args, "selectors"),
+          git_diff_ref: args.text_at("git_diff"),
+          stale_only: args.bool_at("stale_only") or false,
+          all_metrics: args.bool_at("all_metrics") or false,
+          fail_on_breaking: args.bool_at("fail_on_breaking") or false,
+          github_pr: None,
+          github_repo: None,
+          github_api_base: None
+        )
+        case CiDiff.run_ci_diff(files, cmd, net, clock, rng, env, opts, "mcp")
+          Error(e): Mcp.tool_error(rpc_id, e)
+          Ok(rep):
+            resp = Mcp.tool_ok(
+              rpc_id,
+              "CI diff [#{rep.status}] (#{rep.base_env} -> #{rep.head_env}): #{rep.asset_diffs.size} asset diff(s), #{rep.metric_diffs.size} metric diff(s), #{rep.breaking_changes.size} breaking issue(s).",
+              Some(rep.to_json)
+            )
+            publish_live(resp, "mcp.ci_diff")
         end
       else
         Mcp.tool_error(rpc_id, "unknown tool '#{name}'")

@@ -31,6 +31,7 @@ const MCP_TOOLS = [
   "danaflow_list_sources",
   "danaflow_sync_source",
   "danaflow_source_quarantine",
+  "danaflow_ci_diff",
 ];
 
 const MCP_RESOURCES = [

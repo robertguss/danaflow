@@ -60,6 +60,7 @@ api_list_sources,
 api_sync_source,
 api_reset_source_watermark,
 api_source_quarantine,
+api_ci_diff,
 webhook_sensor,
 post_mcp,
 job_scheduler_tick,
@@ -78,6 +79,7 @@ use Arvo.Session
 use Auth.Guard
 use Command
 use Date
+use Engine.CiDiff
 use Engine.Dag
 use Engine.Executor
 use Engine.Ingest
@@ -1356,6 +1358,43 @@ fn api_source_quarantine(
     fn(e) AppBadRequest(reason: e) end
   )
   Ok(Api.json_response(200, payload))
+end
+
+## `POST /api/ci-diff` — Runs isolated PR data impact + governed semantic metric KPI diff.
+fn api_ci_diff(
+  req: Api.Request,
+  files: Files,
+  cmd: Command,
+  net: Network,
+  clock: Clock,
+  rng: SecureRandom,
+  env: Env
+) : Result(Api.Response, AppError)
+  p = try require_auth_for_mutation(req, files.read_only, clock, env)
+  body = try parse_body(req)
+  opts = CiDiff.CiDiffOptions(
+    base_env: (body.text_at("base_env") or "prod").trim,
+    head_env: (body.text_at("head_env") or "pr_stage").trim,
+    selectors: str_list_field(body, "selectors"),
+    git_diff_ref: body.text_at("git_diff"),
+    stale_only: body.bool_at("stale_only") or false,
+    all_metrics: body.bool_at("all_metrics") or false,
+    fail_on_breaking: body.bool_at("fail_on_breaking") or false,
+    github_pr: None,
+    github_repo: None,
+    github_api_base: None
+  )
+  report = try CiDiff.run_ci_diff(
+    files,
+    cmd,
+    net,
+    clock,
+    rng,
+    env,
+    opts,
+    p.email
+  ).map_error(fn(e) AppBadRequest(reason: e) end)
+  Ok(publish_ws(Api.json_response(200, report.to_json), "ci_diff.completed"))
 end
 
 ## `GET /governance` — Cryptographic Ledger Proof, Policy, Search & Doctor (`ReadFiles`-only).

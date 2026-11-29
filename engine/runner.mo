@@ -7,6 +7,7 @@ pid_epoch,
 resolve_db_uri_and_dialect,
 load_and_sync,
 preview_plan,
+run_pipeline_in_venv,
 run_pipeline_sync,
 queue_and_broadcast,
 promote_world_live,
@@ -168,9 +169,9 @@ fn publish_reload(net: Network, env: Env, only_props: List(Text)) : Unit
   Unit
 end
 
-## Synchronously executes all selected topological waves (used by CLI `materialize`, `backfill`,
-## and synchronous `--stage` / MCP stage testing).
-fn run_pipeline_sync(
+## Synchronously executes all selected topological waves with an optional named Stage
+## Virtual Environment (e.g. `pr_42` for CI PR impact checks).
+fn run_pipeline_in_venv(
   files: Files,
   cmd: Command,
   net: Network,
@@ -183,6 +184,7 @@ fn run_pipeline_sync(
   partition_opt: Option(Text),
   stage?: Bool,
   stage_label: Text,
+  stage_venv_opt: Option(Text),
   trigger: Text,
   principal: Text
 ) : Result(LiveRunResult, Text)
@@ -217,7 +219,14 @@ fn run_pipeline_sync(
   end
 
   prof = active_env_profile(m, env_name)
-  venv_name = if stage?: "stage" else: prof.virtual_env
+  venv_name = if stage?
+    case stage_venv_opt
+      Some(hv) if not hv.trim.empty?: hv.trim
+      Some(_) | None: "stage"
+    end
+  else
+    prof.virtual_env
+  end
   run_mode = if stage?: "stage" else: "live"
 
   # Queue run first so stage world knows its run_id
@@ -308,6 +317,43 @@ fn run_pipeline_sync(
   end
   publish_reload(net, env, [])
   Ok(LiveRunResult(run_rec: last_run, steps: final_steps, world_opt: final_world, diffs: diffs))
+end
+
+## Synchronously executes all selected topological waves (used by CLI `materialize`, `backfill`,
+## and synchronous `--stage` / MCP stage testing).
+fn run_pipeline_sync(
+  files: Files,
+  cmd: Command,
+  net: Network,
+  clock: Clock,
+  rng: SecureRandom,
+  env: Env,
+  selectors: List(Text),
+  from_asset: Option(Text),
+  stale_only?: Bool,
+  partition_opt: Option(Text),
+  stage?: Bool,
+  stage_label: Text,
+  trigger: Text,
+  principal: Text
+) : Result(LiveRunResult, Text)
+  run_pipeline_in_venv(
+    files,
+    cmd,
+    net,
+    clock,
+    rng,
+    env,
+    selectors,
+    from_asset,
+    stale_only?,
+    partition_opt,
+    stage?,
+    stage_label,
+    None,
+    trigger,
+    principal
+  )
 end
 
 ## Queues an asynchronous background run executed by `job "worker"` and notifies SSE clients.

@@ -465,7 +465,16 @@ fn execute_step(
   wrapper = resolve_wrapper(m, run_rec.env_name)
   secrets = Scrub.collect_env_secrets(env, m.discovered_secret_vars)
   is_stage? = run_rec.mode == "stage"
-  target_env_for_sql = if is_stage?: "stage_#{Text.from_chars(run_rec.id.chars.take(8))}" else: run_rec.virtual_env
+  target_env_for_sql = if is_stage?
+    rv = run_rec.virtual_env.trim
+    if not rv.empty? and rv != "stage" and rv != profile.virtual_env
+      rv
+    else
+      "stage_#{Text.from_chars(run_rec.id.chars.take(8))}"
+    end
+  else
+    run_rec.virtual_env
+  end
 
   var attempt = 0
   max_attempts = 1 + (if asset.retries > 0: asset.retries else: 0)

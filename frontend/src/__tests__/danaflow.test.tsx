@@ -582,4 +582,111 @@ describe("DanaFlow Inertia pages", () => {
     expect(screen.getByText("type_mismatch:amount:expected_float")).toBeTruthy();
     expect(screen.getByText(/\{"scholarship_id":"S-999","amount":"TBD"\}/)).toBeTruthy();
   });
+
+  it("runs PR Data Impact & Metric Diff from RunsTimeline, renders breaking/FERPA deltas, and toggles Markdown", async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({
+        project_name: "academy-lake",
+        base_env: "prod",
+        head_env: "pr_42",
+        run_id: "run_000009",
+        world_id: "wld_pr_42",
+        status: "fail",
+        exit_code: 1,
+        changed_files: ["sql/stg_enrollments.sql"],
+        selected_assets: ["stg_enrollments", "retention_cohorts"],
+        asset_diffs: [
+          {
+            asset_key: "stg_enrollments",
+            mode: "table",
+            before_rows: 36,
+            after_rows: 36,
+            delta_rows: 0,
+            before_columns: ["student_id", "course_id", "gpa"],
+            after_columns: ["student_id", "risk_band", "gpa"],
+            added_columns: ["risk_band"],
+            removed_columns: ["course_id"],
+            fanout_warning: false,
+            notes: ["course_id dropped"],
+          },
+        ],
+        metric_diffs: [
+          {
+            metric_key: "avg_gpa",
+            label: "Average GPA",
+            asset_key: "stg_enrollments",
+            format: "decimal",
+            base_value: 3.1,
+            head_value: 3.25,
+            delta: 0.15,
+            delta_pct: 4.8387,
+            base_group_size: 36,
+            head_group_size: 8,
+            base_suppressed_groups: 0,
+            head_suppressed_groups: 1,
+            min_group_size_enforced: 10,
+            ferpa_regression: true,
+            status: "ferpa_regression",
+            note: "suppressed below k-anonymity floor",
+          },
+        ],
+        breaking_changes: [
+          "Breaking schema removal on asset 'stg_enrollments': removed column(s) [course_id]",
+          "FERPA k-anonymity regression on metric 'avg_gpa': suppressed groups 0 -> 1 (min k=10)",
+        ],
+        warnings: [],
+        failed_steps: [],
+        quarantine_total: 0,
+        ledger_verified: true,
+        ledger_tip_hash: "blake3_deadbeef1234567890abcdef",
+        ledger_entries: 18,
+        markdown: "## DanaFlow PR Impact\n- `avg_gpa`: +0.15\n- Proof: `blake3_deadbeef1234567890abcdef`",
+      }),
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const props: RunsTimelinePageProps = {
+      ...sharedBase,
+      checks: [],
+      runs: [],
+      selected_run: null,
+      steps: [],
+      virtual_envs: [],
+      worlds: [],
+    };
+
+    render(<RunsTimeline {...props} />);
+    fireEvent.change(screen.getByLabelText("Head PR Env"), { target: { value: "pr_42" } });
+    fireEvent.change(screen.getByLabelText("Selectors"), { target: { value: "stg_enrollments+" } });
+    fireEvent.click(screen.getByLabelText("Fail on breaking changes"));
+    fireEvent.click(screen.getByRole("button", { name: "Run PR Impact Diff" }));
+
+    await waitFor(() => {
+      expect(screen.getByTestId("ci-diff-report")).toBeTruthy();
+    });
+
+    expect(fetchMock).toHaveBeenCalledWith(
+      "/api/ci-diff",
+      expect.objectContaining({
+        method: "POST",
+        body: JSON.stringify({
+          base_env: "prod",
+          head_env: "pr_42",
+          selectors: ["stg_enrollments+"],
+          all_metrics: true,
+          fail_on_breaking: true,
+        }),
+      }),
+    );
+
+    expect(screen.getByText(/FAIL · prod → pr_42 \(exit 1\)/)).toBeTruthy();
+    expect(screen.getByText("+risk_band")).toBeTruthy();
+    expect(screen.getByText("-course_id")).toBeTruthy();
+    expect(screen.getByText("FERPA REGRESSION")).toBeTruthy();
+    expect(screen.getByText(/blake3_deadbeef1/)).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Show Markdown Preview" }));
+    expect(screen.getByTestId("ci-diff-markdown").textContent).toContain("## DanaFlow PR Impact");
+  });
 });

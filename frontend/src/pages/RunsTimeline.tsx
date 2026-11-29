@@ -1,6 +1,7 @@
 import { Link, router } from "@inertiajs/react";
 import { useState } from "react";
 import type { RunsTimelinePageProps } from "../arvo.gen";
+import CiDiffPanel from "../components/CiDiffPanel";
 import ControlShell from "../components/ControlShell";
 import GanttWaterfall from "../components/GanttWaterfall";
 import StageDiffDrawer from "../components/StageDiffDrawer";
@@ -211,6 +212,8 @@ export default function RunsTimeline(props: RunsTimelinePageProps) {
                 ))}
               </div>
             </section>
+
+            <CiDiffPanel />
           </div>
         </div>
       </div>

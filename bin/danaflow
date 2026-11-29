@@ -57,7 +57,8 @@ Usage:
   danaflow backfill [MANIFEST] --asset KEY --partitions k1,k2,...
   danaflow promote <WORLD_ID> [MANIFEST] [--env prod]
   danaflow rollback --version N [MANIFEST] [--env prod]
-  danaflow init [--name NAME] [--write]
+  danaflow init [--name NAME] [--ci] [--write]
+  danaflow ci-diff [MANIFEST] [--base prod] [--head pr_stage] [--select a+] [--git-diff origin/main] [--markdown] [--fail-on-breaking] [--github-pr N]
   danaflow import <runkeel|dbt> <PATH>
   danaflow mcp [--url http://127.0.0.1:8095/mcp] [--token TOKEN]
 EOF
@@ -334,7 +335,7 @@ case "$SUB" in
     cd "$RESOLVED_PROJECT_DIR"
     exec "$MO_BIN" run --root "$RESOLVED_PROJECT_DIR" "$DANAFLOW_ROOT/main.mo" "$SUB" "$@" --manifest "$RESOLVED_MANIFEST_FILE"
     ;;
-  plan|doctor|materialize|backfill|promote|rollback|seed-sync|metrics|query|sources|sync|quarantine)
+  plan|doctor|materialize|backfill|promote|rollback|seed-sync|metrics|query|sources|sync|quarantine|ci-diff)
     resolve_manifest_and_dir "$@"
     export DANAFLOW_MANIFEST="$RESOLVED_MANIFEST_FILE"
     if [[ "$SUB" != "promote" && "$SUB" != "rollback" && -n "$RESOLVED_ENV" ]]; then

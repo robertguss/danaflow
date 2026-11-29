@@ -9,7 +9,7 @@
 - **Native Keel Telemetry & Drift Gates:** Captures structured PSI scores (`drift_psi_txt`) and blocking/advisory verdicts directly from `driftkeel`, `auditkeel`, and `evalkeel` JSON outputs alongside 14-run rolling-median anomaly detection.
 - **Column-Level & `[pii]`/`[ferpa]` Privacy Lineage + DanaBook Loop:** Combines `dana explain` sensitivity provenance with `sqlkeel lineage` column blast-radius graphs and 1-click **Open in DanaBook** (`DANAFLOW` -> `DANABOOK_URL/explorer?...`) deep-links.
 - **Zero-Ops Single Control Plane → Laptop to Render:** Runs locally via `bin/danaflow dev` (zero login friction, `fnox exec --` secrets) and deploys cleanly to Render with Persistent Disk, `Arvo.Auth`, crash-safe recovery, webhook/Slack alerts, and SHA-256 hash-chained `_modb_audit` Run Proof Receipts.
-- **AI-Native Operations (`POST /mcp` + `bin/danaflow mcp`):** 18 MCP tools & 4 resources for incident triage, safe speculative dry-runs, and approval proposals.
+- **AI-Native Operations (`POST /mcp` + `bin/danaflow mcp`):** 25 MCP tools & 6 resources for incident triage, safe speculative dry-runs, governed BI queries, ingestion drift quarantine, PR impact diffs, and approval proposals.
 
 ## Quickstart
 
@@ -56,7 +56,7 @@ certified = true
 - **CLI Commands:**
   - `danaflow metrics [MANIFEST]` — list declared metrics and effective policy thresholds.
   - `danaflow query <METRIC> [MANIFEST] [--by d1,d2] [--where col=val] [--limit N] [--venv NAME]` — run governed SQL queries against SQLite or PostgreSQL Virtual Environments.
-- **MCP 2025-03-26 (24 tools, 6 resources):** Includes metrics (`danaflow_list_metrics`, `danaflow_query_metric`, `danaflow_list_dashboards`, resource `danaflow://metrics`) and ingestion sources (`danaflow_list_sources`, `danaflow_sync_source`, `danaflow_source_quarantine`, resource `danaflow://sources`).
+- **MCP 2025-03-26 (25 tools, 6 resources):** Includes metrics (`danaflow_list_metrics`, `danaflow_query_metric`, `danaflow_list_dashboards`, resource `danaflow://metrics`), ingestion sources (`danaflow_list_sources`, `danaflow_sync_source`, `danaflow_source_quarantine`, resource `danaflow://sources`), and PR CI diffs (`danaflow_ci_diff`).
 
 ## Declarative Zero-Vendor Ingestion & Schema Drift Quarantine
 
@@ -85,3 +85,23 @@ schema = { id = "text", updated_at = "text", amount = "float" }
   - `evolve`: Automatically executes `ALTER TABLE ADD COLUMN` / type widening when new fields arrive.
   - `quarantine`: Loads valid records into `target_table` and routes malformed/drifted payloads to `<table>__quarantine` for audit inspection.
 - **Interactive Sources & Drift Studio (`GET /sources`) + CLI:** Inspect watermarks, drift events, and quarantined payloads in the UI or via `danaflow sources`, `danaflow sync <SOURCE> [--full-refresh] [--stage]`, and `danaflow quarantine <SOURCE> [--limit N]`.
+
+## Automated PR Data Impact & Metric Diff Bot (`danaflow ci-diff`)
+
+Execute PR changes inside an isolated named Virtual Data Environment (`pr_<N>`) against a live `prod` baseline, catch breaking schema/privacy regressions before merge, and post idempotent Markdown PR impact reports:
+
+```bash
+# 1. Scaffold .github/workflows/danaflow-pr-diff.yml in one command
+./bin/danaflow init --ci --write
+
+# 2. Run isolated PR impact diff from git changes and post/update PR comment
+./bin/danaflow ci-diff examples/academy-lake/danaflow.toml \
+  --base prod --head pr_42 --git-diff origin/main \
+  --fail-on-breaking --markdown --github-pr 42 --repo owner/repo
+```
+
+- **CLI Flags (`danaflow ci-diff`):** Supports `--base`, `--head`, `--select` (repeatable), `--git-diff <ref>`, `--stale`, `--all-metrics`, `--fail-on-breaking`, `--markdown` / `--format markdown`, `--output <file>`, `--github-pr <num>`, `--repo <owner/repo>`, and `--github-api-base <url>`.
+- **Isolated PR Virtual Envs:** Executes impacted assets and downstream dependents (`key+`) in `pr_<N>` (`pr_42__<tbl>` on SQLite, `pr_42.<tbl>` on PostgreSQL) without touching `prod`.
+- **Breaking Schema & FERPA Regression Gates:** Flags removed columns (`breaking_changes`), fanout warnings, quarantined drift rows, and governed metric k-anonymity regressions (e.g., `base_suppressed_groups -> head_suppressed_groups` under `min_group_size`) alongside base-vs-head KPI deltas and a cryptographic MoDB `_modb_audit` ledger proof hash.
+- **Idempotent GitHub PR Comments (`bin/danaflow-github.py`):** Uses `GITHUB_TOKEN`/`GH_TOKEN` from the environment and embeds `<!-- danaflow-ci-diff:<marker> -->` so repeated PR pushes update the existing comment via `PATCH` instead of spamming PR threads.
+- **Control Plane UI + API + MCP:** Trigger diffs and preview PR Markdown interactively in **Runs & Stages (`GET /runs`)**, via `POST /api/ci-diff`, or through the MCP tool `danaflow_ci_diff` (25 tools, 6 resources total).

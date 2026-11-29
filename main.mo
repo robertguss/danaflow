@@ -7,6 +7,7 @@ use Api
 use Arvo.WebTest
 use Auth.Guard
 use Command
+use Engine.CiDiff
 use Engine.Dag
 use Engine.Executor
 use Engine.Ingest
@@ -74,6 +75,7 @@ api
     post "/sources/:key/sync" Routes.api_sync_source
     post "/sources/:key/reset-watermark" Routes.api_reset_source_watermark
     get "/sources/:key/quarantine" Routes.api_source_quarantine
+    post "/ci-diff" Routes.api_ci_diff
     post "/governance/verify-ledger" Routes.api_verify_ledger
     post "/reload" Routes.api_reload_manifest
   end
@@ -398,6 +400,26 @@ fn main(
 
   if sub == "init"
     pname = flag_val(raw, "--name") or "danaflow-project"
+    if raw.contains?("--ci")
+      wf_yaml = CiDiff.github_actions_workflow_yaml(pname)
+      c = if raw.contains?("--write")
+        _mk = files.make_folder(".github")
+        _mk2 = files.make_folder(".github/workflows")
+        wf_path = ".github/workflows/danaflow-pr-diff.yml"
+        case files.write_text(wf_path, wf_yaml)
+          Ok(_):
+            console.print("Wrote #{wf_path}")
+            0
+          Error(fe):
+            console.error("failed writing #{wf_path}: #{fe}")
+            2
+        end
+      else
+        console.print(wf_yaml)
+        0
+      end
+      return c
+    end
     toml_out = Config.scan_project_toml(files.read_only, pname)
     c = if raw.contains?("--write")
       case files.write_text("danaflow.toml", toml_out)
@@ -730,6 +752,53 @@ fn main(
     return c
   end
 
+  if sub == "ci-diff"
+    e = eff_env(env, raw)
+    pr_opt = case flag_val(raw, "--github-pr")
+      Some(s):
+        case s.trim.to_int
+          Some(n) if n > 0: Some(n)
+          Some(_) | None:
+            console.error("invalid --github-pr '#{s}' (must be positive integer)")
+            return 2
+        end
+      None: None
+    end
+    md? = raw.contains?("--markdown") or ((flag_val(raw, "--format") or "").trim.ascii_lowercase == "markdown")
+    opts = CiDiff.CiDiffOptions(
+      base_env: flag_val(raw, "--base") or "prod",
+      head_env: flag_val(raw, "--head") or "pr_stage",
+      selectors: flag_vals(raw, "--select"),
+      git_diff_ref: flag_val(raw, "--git-diff"),
+      stale_only: raw.contains?("--stale"),
+      all_metrics: raw.contains?("--all-metrics"),
+      fail_on_breaking: raw.contains?("--fail-on-breaking"),
+      github_pr: pr_opt,
+      github_repo: flag_val(raw, "--repo"),
+      github_api_base: flag_val(raw, "--github-api-base")
+    )
+    c = case CiDiff.run_ci_diff(files, cmd, net, clock, rng, e, opts, "cli:ci-diff")
+      Error(err):
+        console.error("ci-diff failed: #{err}")
+        1
+      Ok(rep):
+        rendered = if md?: rep.markdown else: rep.to_json.pretty
+        case flag_val(raw, "--output")
+          Some(out_p) if not out_p.trim.empty?:
+            case files.write_text(out_p.trim, rendered)
+              Ok(_): Unit
+              Error(fe):
+                console.error("failed writing --output '#{out_p}': #{fe}")
+                return 2
+            end
+          Some(_) | None: Unit
+        end
+        console.print(rendered)
+        rep.exit_code
+    end
+    return c
+  end
+
   console.error("unknown command '#{sub}'")
   2
 end
@@ -968,12 +1037,12 @@ test "DanaFlow contracts, Inertia pages, background wave worker, Stage World pro
   assert dash_list.status == 200
   assert (must_json_ok(dash_list).list_at("dashboards") or []).size == 1
 
-  # 5. MCP Protocol (24 tools + 6 resources + doctor & metrics tool calls)
+  # 5. MCP Protocol (25 tools + 6 resources + doctor & metrics tool calls)
   init_res = app.send(Api.post("/mcp").with_json(mcp_rpc(1, "initialize", Json.Object({}))))
   assert init_res.status == 200
   tools_res = app.send(Api.post("/mcp").with_json(mcp_rpc(2, "tools/list", Json.Object({}))))
   assert tools_res.status == 200
-  assert (must_json_ok(tools_res).list_at("result.tools") or []).size == 24
+  assert (must_json_ok(tools_res).list_at("result.tools") or []).size == 25
 
   res_res = app.send(Api.post("/mcp").with_json(mcp_rpc(3, "resources/list", Json.Object({}))))
   assert (must_json_ok(res_res).list_at("result.resources") or []).size == 6
@@ -1144,4 +1213,27 @@ test "DanaFlow contracts, Inertia pages, background wave worker, Stage World pro
   )
   assert mcp_q.status == 200
   assert (must_json_ok(mcp_q).list_at("result.structuredContent.rows") or []).size == 1
+
+  # 8. CI PR Diff Validation & GitHub Actions workflow generation (`init --ci`)
+  c_ci = Console.fake()
+  assert main(
+    Args.of(["init", "--ci", "--name", "ci-app"]),
+    f_empty,
+    cmd_empty,
+    net_empty,
+    clk0,
+    rng0,
+    Env.of({}),
+    c_ci
+  ) == 0
+  wf_printed = c_ci.printed.first or ""
+  assert wf_printed.contains?("danaflow ci-diff")
+  assert wf_printed.contains?("ci-app")
+
+  bad_ci = app.send(
+    Api.post("/api/ci-diff").with_json(
+      Json.Object({"base_env": Json.String("prod"), "head_env": Json.String("prod")})
+    )
+  )
+  assert bad_ci.status == 400
 end
