@@ -99,3 +99,15 @@ time_dimension = "term"
 privacy_tags = ["ferpa"]
 min_group_size = 10
 certified = true
+
+[source.raw_scholarships]
+kind = "file"
+description = "Synthetic scholarship awards CSV demonstrating schema drift quarantine on malformed amount='TBD'"
+owner = "data-eng"
+path = "data/raw_scholarships.csv"
+db = "AcademyDb"
+target_table = "raw_scholarships"
+write_mode = "replace"
+drift_policy = "quarantine"
+schema = { scholarship_id = "text", student_id = "text", term = "text", amount = "float" }
+tags = ["financial-aid"]

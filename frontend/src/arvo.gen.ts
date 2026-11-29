@@ -119,6 +119,52 @@ export interface MetricsStudioProps {
 
 export type MetricsStudioPageProps = MetricsStudioProps & SharedProps;
 
+export interface SourceStateRecord {
+  source_key: string;
+  connector: string;
+  target_relation: string;
+  quarantine_relation: string;
+  watermark: string | null;
+  schema_json: string;
+  last_drift_events_json: string;
+  last_rows_loaded: number;
+  last_quarantine_rows: number;
+  total_quarantine_rows: number;
+  last_sync_status: string;
+  last_error: string | null;
+  last_run_id: string | null;
+  last_synced_at: string | null;
+  updated_at: string;
+}
+
+export interface SourceCatalogView {
+  key: string;
+  connector: string;
+  description: string;
+  owner: string;
+  group: string;
+  format: string;
+  pagination: string;
+  write_mode: string;
+  primary_key: string | null;
+  cursor_field: string | null;
+  drift_policy: string;
+  target_table: string;
+  quarantine_table: string;
+  schedule: string | null;
+  tags: string[];
+  declared_schema_json: string;
+  state: SourceStateRecord | null;
+}
+
+export interface SourcesStudioProps {
+  project_name: string;
+  active_env: string;
+  sources: SourceCatalogView[];
+}
+
+export type SourcesStudioPageProps = SourcesStudioProps & SharedProps;
+
 export interface ArvoPagePropsMap {
   AssetDetail: AssetDetailPageProps;
   AssetGraph: AssetGraphPageProps;
@@ -127,6 +173,7 @@ export interface ArvoPagePropsMap {
   MetricsStudio: MetricsStudioPageProps;
   RunsTimeline: RunsTimelinePageProps;
   SchedulesSensors: SchedulesSensorsPageProps;
+  SourcesStudio: SourcesStudioPageProps;
 }
 
 export type ArvoPageName = keyof ArvoPagePropsMap;

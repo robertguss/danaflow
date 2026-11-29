@@ -150,7 +150,10 @@ fn effective_min_group_size(rf: ReadFiles, m: Manifest, metric: MetricDef, asset
   base_k = if metric.min_group_size > 0: metric.min_group_size else: 0
   governed? = (not metric.privacy_tags.empty?) or (not asset.tags.empty?) or case asset.kind
     DanaAsset(file: _, allow_export: _, dialect: _): true
-    SqlAsset(file: _, dialect: _, db: _) | KeelAsset(tool: _, args: _) | CommandAsset(cmd: _): false
+    SqlAsset(file: _, dialect: _, db: _) | KeelAsset(tool: _, args: _) | CommandAsset(cmd: _) | SourceAsset(
+      source_key: _,
+      connector: _
+    ): false
   end
   if governed?
     pol_k = policy_min_group_size(rf, m)
@@ -289,8 +292,9 @@ fn resolve_asset_db(m: Manifest, asset: AssetDef, env_name: Text) : (Text, Text)
     None:
       case asset.kind
         SqlAsset(file: _, dialect: _, db: d2): Some(d2)
-        DanaAsset(file: _, allow_export: _, dialect: _) | KeelAsset(tool: _, args: _) | CommandAsset(cmd: _):
-          None
+        DanaAsset(file: _, allow_export: _, dialect: _) | KeelAsset(tool: _, args: _) | CommandAsset(
+          cmd: _
+        ) | SourceAsset(source_key: _, connector: _): None
       end
   end
   uri = case pref
@@ -314,8 +318,9 @@ fn resolve_asset_db(m: Manifest, asset: AssetDef, env_name: Text) : (Text, Text)
   else
     case asset.kind
       SqlAsset(file: _, dialect: sqd, db: _): sqd
-      DanaAsset(file: _, allow_export: _, dialect: _) | KeelAsset(tool: _, args: _) | CommandAsset(cmd: _):
-        "sqlite"
+      DanaAsset(file: _, allow_export: _, dialect: _) | KeelAsset(tool: _, args: _) | CommandAsset(
+        cmd: _
+      ) | SourceAsset(source_key: _, connector: _): "sqlite"
     end
   end
   (uri, dialect)

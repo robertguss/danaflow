@@ -1,5 +1,5 @@
 ## Streamable HTTP MCP (2025-03-26) control-plane server built on `Arvo.Mcp`.
-## Exposes 18 inspection/planning/stage/execution tools and 4 resources with live SSE sync.
+## Exposes 24 inspection/planning/ingestion/metrics/stage/execution tools and 6 resources with live SSE sync.
 module Mcp.Server
 expose server_info,
 tool_defs,
@@ -13,6 +13,7 @@ use Auth.Guard
 use Command
 use Engine.Dag
 use Engine.Executor
+use Engine.Ingest
 use Engine.Metrics
 use Engine.Runner
 use Json
@@ -272,11 +273,42 @@ fn tool_defs() : List(Mcp.ToolDef)
       description: "List saved governed BI dashboard cards stored in the MoDB control plane.",
       input_schema: Mcp.object_schema({}, []),
       read_only?: true
+    ),
+    Mcp.ToolDef(
+      name: "danaflow_list_sources",
+      description: "List configured [source.*] ingestion connectors, drift policies, schemas, and MoDB watermarks.",
+      input_schema: Mcp.object_schema({}, []),
+      read_only?: true
+    ),
+    Mcp.ToolDef(
+      name: "danaflow_sync_source",
+      description: "Sync one declarative [source.*] ingestion connector with schema drift enforcement (strict/evolve/quarantine).",
+      input_schema: Mcp.object_schema(
+        {
+          "source_key": str_prop("Declared [source.*] key from danaflow.toml"),
+          "full_refresh": bool_prop("Ignore stored incremental watermark and re-fetch full source"),
+          "stage": bool_prop("Run ingestion inside an isolated Stage schema without mutating prod or watermark")
+        },
+        ["source_key"]
+      ),
+      read_only?: false
+    ),
+    Mcp.ToolDef(
+      name: "danaflow_source_quarantine",
+      description: "Inspect recent schema-drift / malformed rows quarantined for a [source.*] connector.",
+      input_schema: Mcp.object_schema(
+        {
+          "source_key": str_prop("Declared [source.*] key from danaflow.toml"),
+          "limit": int_prop("Max quarantined rows to return (default 50)")
+        },
+        ["source_key"]
+      ),
+      read_only?: true
     )
   ]
 end
 
-## Exactly 5 MCP resources exposed by `resources/list`.
+## Exactly 6 MCP resources exposed by `resources/list`.
 fn resource_defs() : List(Mcp.ResourceDef)
   [
     Mcp.ResourceDef(
@@ -307,6 +339,12 @@ fn resource_defs() : List(Mcp.ResourceDef)
       uri: "danaflow://metrics",
       name: "Governed Semantic Metrics Catalog",
       description: "Certified [metric.*] definitions, dimensions, and FERPA min_group_size thresholds",
+      mime_type: "application/json"
+    ),
+    Mcp.ResourceDef(
+      uri: "danaflow://sources",
+      name: "Declarative Ingestion Sources & Drift State",
+      description: "Configured [source.*] connectors, write modes, drift policies, and MoDB watermarks",
       mime_type: "application/json"
     )
   ]
@@ -408,6 +446,49 @@ fn handle_read_resource(
           "project": Json.String(m.project.name),
           "policy_min_group_size": Json.int(Metrics.policy_min_group_size(rf, m)),
           "metrics": m.metrics.to_json
+        }).pretty
+      Error(ce): Json.Object({"error": Json.String(Config.config_err_text(ce))}).pretty
+    end
+    Mcp.resource_response(
+      rpc_id,
+      [Mcp.ResourceContent(uri: uri, mime_type: "application/json", text: out_txt)]
+    )
+  else if uri == "danaflow://sources"
+    out_txt = case Config.load_manifest(rf, Runner.manifest_path(env), env)
+      Ok(m):
+        dbp = db_path(env)
+        states = if rf.exists?(dbp)
+          case ControlPlane.list_source_states(rf, dbp)
+            Ok(xs): xs
+            Error(_): []
+          end
+        else
+          []
+        end
+        by_k = states.map(fn(st) (st.source_key, st) end).to_map
+        items = m.sources.map(
+          fn(s)
+            Json.Object({
+              "key": Json.String(s.key),
+              "connector": Json.String(s.connector),
+              "target_table": Json.String(s.target_table),
+              "quarantine_table": Json.String(s.quarantine_table),
+              "write_mode": Json.String(s.write_mode),
+              "drift_policy": Json.String(s.drift_policy),
+              "cursor_field": case s.cursor_field
+                Some(c): Json.String(c)
+                None: Json.Null
+              end,
+              "state": case by_k.get(s.key)
+                Some(st): st.to_json
+                None: Json.Null
+              end
+            })
+          end
+        )
+        Json.Object({
+          "project": Json.String(m.project.name),
+          "sources": Json.Array(items)
         }).pretty
       Error(ce): Json.Object({"error": Json.String(Config.config_err_text(ce))}).pretty
     end
@@ -876,6 +957,99 @@ fn handle_mcp(
               "#{cards.size} saved governed dashboard card(s).",
               Some(Json.Object({"dashboards": cards.to_json}))
             )
+        end
+      else if name == "danaflow_list_sources"
+        case Config.load_manifest(rf, Runner.manifest_path(env), env)
+          Error(ce): Mcp.tool_error(rpc_id, Config.config_err_text(ce))
+          Ok(m):
+            states = if rf.exists?(dbp)
+              case ControlPlane.list_source_states(rf, dbp)
+                Ok(xs): xs
+                Error(_): []
+              end
+            else
+              []
+            end
+            by_k = states.map(fn(st) (st.source_key, st) end).to_map
+            items = m.sources.map(
+              fn(s)
+                Json.Object({
+                  "key": Json.String(s.key),
+                  "connector": Json.String(s.connector),
+                  "target_table": Json.String(s.target_table),
+                  "quarantine_table": Json.String(s.quarantine_table),
+                  "write_mode": Json.String(s.write_mode),
+                  "drift_policy": Json.String(s.drift_policy),
+                  "state": case by_k.get(s.key)
+                    Some(st): st.to_json
+                    None: Json.Null
+                  end
+                })
+              end
+            )
+            Mcp.tool_ok(
+              rpc_id,
+              "#{m.sources.size} configured ingestion source(s).",
+              Some(Json.Object({"project": Json.String(m.project.name), "sources": Json.Array(items)}))
+            )
+        end
+      else if name == "danaflow_sync_source"
+        sk = case req_text(args, "source_key")
+          Ok(v): v
+          Error(e): return Mcp.tool_error(rpc_id, e)
+        end
+        m = case Config.load_manifest(rf, Runner.manifest_path(env), env)
+          Ok(man): man
+          Error(ce): return Mcp.tool_error(rpc_id, Config.config_err_text(ce))
+        end
+        full_ref = args.bool_at("full_refresh") or false
+        stage? = args.bool_at("stage") or false
+        rid = if stage?: "mcp_stage_#{rng.bytes(2).to_hex}" else: "mcp"
+        stage_opt = if stage?: Some("stage_#{rid}") else: None
+        case Ingest.sync_source(files, cmd, net, clock, env, m, sk, full_ref, stage_opt, rid, "mcp")
+          Error(e): Mcp.tool_error(rpc_id, e)
+          Ok(sres):
+            resp = Mcp.tool_ok(
+              rpc_id,
+              "Synced '#{sres.source_key}' (#{sres.connector}): #{sres.rows_loaded} loaded, #{sres.quarantine_rows} quarantined -> #{sres.relation}.",
+              Some(
+                Json.Object({
+                  "ok": Json.Boolean(sres.ok),
+                  "source_key": Json.String(sres.source_key),
+                  "connector": Json.String(sres.connector),
+                  "relation": Json.String(sres.relation),
+                  "quarantine_relation": Json.String(sres.quarantine_relation),
+                  "dialect": Json.String(sres.dialect),
+                  "write_mode": Json.String(sres.write_mode),
+                  "drift_policy": Json.String(sres.drift_policy),
+                  "rows_loaded": Json.int(sres.rows_loaded),
+                  "row_count": Json.int(sres.row_count),
+                  "quarantine_rows": Json.int(sres.quarantine_rows),
+                  "new_watermark": case sres.new_watermark
+                    Some(w): Json.String(w)
+                    None: Json.Null
+                  end,
+                  "drift_events_json": Json.String(sres.drift_events_json)
+                })
+              )
+            )
+            publish_live(resp, "mcp.source_synced")
+        end
+      else if name == "danaflow_source_quarantine"
+        sk = case req_text(args, "source_key")
+          Ok(v): v
+          Error(e): return Mcp.tool_error(rpc_id, e)
+        end
+        m = case Config.load_manifest(rf, Runner.manifest_path(env), env)
+          Ok(man): man
+          Error(ce): return Mcp.tool_error(rpc_id, Config.config_err_text(ce))
+        end
+        lim = args.int_at("limit") or 50
+        case Ingest.preview_quarantine(rf, cmd, net, env, m, sk, lim)
+          Error(e): Mcp.tool_error(rpc_id, e)
+          Ok(qdata):
+            cnt = (qdata.list_at("rows") or []).size
+            Mcp.tool_ok(rpc_id, "Found #{cnt} quarantined row(s) for source '#{sk}'.", Some(qdata))
         end
       else
         Mcp.tool_error(rpc_id, "unknown tool '#{name}'")

@@ -9,6 +9,7 @@ use Auth.Guard
 use Command
 use Engine.Dag
 use Engine.Executor
+use Engine.Ingest
 use Engine.Metrics
 use Engine.Runner
 use Engine.Venv
@@ -40,6 +41,7 @@ api
   get "/runs" Routes.show_runs_timeline
   get "/schedules" Routes.show_schedules_sensors
   get "/metrics" Routes.show_metrics_studio
+  get "/sources" Routes.show_sources_studio
   get "/governance" Routes.show_governance_audit
 
   scope "/api"
@@ -68,6 +70,10 @@ api
     get "/dashboards" Routes.api_list_dashboards
     post "/dashboards" Routes.api_save_dashboard
     post "/dashboards/:id/delete" Routes.api_delete_dashboard
+    get "/sources" Routes.api_list_sources
+    post "/sources/:key/sync" Routes.api_sync_source
+    post "/sources/:key/reset-watermark" Routes.api_reset_source_watermark
+    get "/sources/:key/quarantine" Routes.api_source_quarantine
     post "/governance/verify-ledger" Routes.api_verify_ledger
     post "/reload" Routes.api_reload_manifest
   end
@@ -566,6 +572,164 @@ fn main(
     return c
   end
 
+  if sub == "sources"
+    e = eff_env(env, raw)
+    mp = manifest_for_cli(e, raw)
+    c = case Config.load_manifest(files.read_only, mp, e)
+      Error(ce):
+        console.error(Config.config_err_text(ce))
+        1
+      Ok(m):
+        dbp = db_path(e)
+        states = if files.read_only.exists?(dbp)
+          case ControlPlane.list_source_states(files.read_only, dbp)
+            Ok(xs): xs
+            Error(_): []
+          end
+        else
+          []
+        end
+        by_k = states.map(fn(st) (st.source_key, st) end).to_map
+        items = m.sources.map(
+          fn(s)
+            Json.Object({
+              "key": Json.String(s.key),
+              "connector": Json.String(s.connector),
+              "target_table": Json.String(s.target_table),
+              "quarantine_table": Json.String(s.quarantine_table),
+              "write_mode": Json.String(s.write_mode),
+              "drift_policy": Json.String(s.drift_policy),
+              "cursor_field": case s.cursor_field
+                Some(cf): Json.String(cf)
+                None: Json.Null
+              end,
+              "state": case by_k.get(s.key)
+                Some(st): st.to_json
+                None: Json.Null
+              end
+            })
+          end
+        )
+        console.print(
+          Json.Object({"project": Json.String(m.project.name), "sources": Json.Array(items)}).to_text
+        )
+        0
+    end
+    return c
+  end
+
+  if sub == "sync"
+    e = eff_env(env, raw)
+    mp = manifest_for_cli(e, raw)
+    var src_opt = flag_val(raw, "--source")
+    var k_idx = 1
+    while k_idx < raw.size
+      tok = (raw.get(k_idx) or "").trim
+      if ["--manifest", "--env", "--source"].contains?(tok)
+        k_idx += 2
+      else if tok.starts_with?("-") or tok.ends_with?(".toml")
+        k_idx += 1
+      else
+        if src_opt is None and not tok.empty?
+          src_opt = Some(tok)
+        end
+        k_idx += 1
+      end
+    end
+    sk = case src_opt
+      Some(k) if not k.trim.empty?: k.trim
+      Some(_) | None:
+        console.error("usage: danaflow sync <SOURCE> [MANIFEST] [--full-refresh] [--stage]")
+        return 2
+    end
+    full_ref = raw.contains?("--full-refresh")
+    stage? = raw.contains?("--stage")
+    rid = "cli_#{rng.bytes(3).to_hex}"
+    stage_opt = if stage?: Some("stage_#{rid}") else: None
+    c = case Config.load_manifest(files.read_only, mp, e)
+      Error(ce):
+        console.error(Config.config_err_text(ce))
+        1
+      Ok(m):
+        case Ingest.sync_source(files, cmd, net, clock, e, m, sk, full_ref, stage_opt, rid, "cli")
+          Error(se):
+            console.error(se)
+            1
+          Ok(sres):
+            console.print(
+              Json.Object({
+                "ok": Json.Boolean(sres.ok),
+                "source_key": Json.String(sres.source_key),
+                "connector": Json.String(sres.connector),
+                "relation": Json.String(sres.relation),
+                "quarantine_relation": Json.String(sres.quarantine_relation),
+                "dialect": Json.String(sres.dialect),
+                "write_mode": Json.String(sres.write_mode),
+                "drift_policy": Json.String(sres.drift_policy),
+                "pages_fetched": Json.int(sres.pages_fetched),
+                "rows_fetched": Json.int(sres.rows_fetched),
+                "rows_loaded": Json.int(sres.rows_loaded),
+                "row_count": Json.int(sres.row_count),
+                "quarantine_rows": Json.int(sres.quarantine_rows),
+                "new_watermark": case sres.new_watermark
+                  Some(w): Json.String(w)
+                  None: Json.Null
+                end,
+                "schema_json": Json.String(sres.schema_json),
+                "drift_events_json": Json.String(sres.drift_events_json)
+              }).to_text
+            )
+            0
+        end
+    end
+    return c
+  end
+
+  if sub == "quarantine"
+    e = eff_env(env, raw)
+    mp = manifest_for_cli(e, raw)
+    var q_src_opt = flag_val(raw, "--source")
+    var q_idx = 1
+    while q_idx < raw.size
+      tok = (raw.get(q_idx) or "").trim
+      if ["--manifest", "--env", "--source", "--limit"].contains?(tok)
+        q_idx += 2
+      else if tok.starts_with?("-") or tok.ends_with?(".toml")
+        q_idx += 1
+      else
+        if q_src_opt is None and not tok.empty?
+          q_src_opt = Some(tok)
+        end
+        q_idx += 1
+      end
+    end
+    sk = case q_src_opt
+      Some(k) if not k.trim.empty?: k.trim
+      Some(_) | None:
+        console.error("usage: danaflow quarantine <SOURCE> [MANIFEST] [--limit N]")
+        return 2
+    end
+    qlim = case flag_val(raw, "--limit")
+      Some(s): s.trim.to_int or 50
+      None: 50
+    end
+    c = case Config.load_manifest(files.read_only, mp, e)
+      Error(ce):
+        console.error(Config.config_err_text(ce))
+        1
+      Ok(m):
+        case Ingest.preview_quarantine(files.read_only, cmd, net, e, m, sk, qlim)
+          Error(qe):
+            console.error(qe)
+            1
+          Ok(qjson):
+            console.print(qjson.to_text)
+            0
+        end
+    end
+    return c
+  end
+
   console.error("unknown command '#{sub}'")
   2
 end
@@ -617,6 +781,7 @@ test "DanaFlow contracts, Inertia pages, background wave worker, Stage World pro
   assert ct_txt.contains?("\"component\":\"SchedulesSensors\"")
   assert ct_txt.contains?("\"component\":\"GovernanceAudit\"")
   assert ct_txt.contains?("\"component\":\"MetricsStudio\"")
+  assert ct_txt.contains?("\"component\":\"SourcesStudio\"")
   assert ct_txt.contains?("\"component\":\"Login\"")
 
   manifest_json = "{\"src/main.tsx\":{\"file\":\"static/app-1.js\",\"css\":[\"static/app-1.css\"],\"isEntry\":true}}"
@@ -803,15 +968,15 @@ test "DanaFlow contracts, Inertia pages, background wave worker, Stage World pro
   assert dash_list.status == 200
   assert (must_json_ok(dash_list).list_at("dashboards") or []).size == 1
 
-  # 5. MCP Protocol (21 tools + 5 resources + doctor & metrics tool calls)
+  # 5. MCP Protocol (24 tools + 6 resources + doctor & metrics tool calls)
   init_res = app.send(Api.post("/mcp").with_json(mcp_rpc(1, "initialize", Json.Object({}))))
   assert init_res.status == 200
   tools_res = app.send(Api.post("/mcp").with_json(mcp_rpc(2, "tools/list", Json.Object({}))))
   assert tools_res.status == 200
-  assert (must_json_ok(tools_res).list_at("result.tools") or []).size == 21
+  assert (must_json_ok(tools_res).list_at("result.tools") or []).size == 24
 
   res_res = app.send(Api.post("/mcp").with_json(mcp_rpc(3, "resources/list", Json.Object({}))))
-  assert (must_json_ok(res_res).list_at("result.resources") or []).size == 5
+  assert (must_json_ok(res_res).list_at("result.resources") or []).size == 6
 
   lm_res = app.send(Api.post("/mcp").with_json(mcp_call(41, "danaflow_list_metrics", Json.Object({}))))
   assert lm_res.status == 200
@@ -841,4 +1006,142 @@ test "DanaFlow contracts, Inertia pages, background wave worker, Stage World pro
   app_auth = ApiTest.start(Main, files, cmd, clk0, auth_env, SecureRandom.seeded(99))
   assert app_auth.send(Api.get("/api/assets")).status == 401
   assert app_auth.send(Api.get("/api/assets").with_bearer("render-secret-999")).status == 200
+
+  # 7. Declarative Sources Studio, Sync, Reset Watermark, Quarantine & Source MCP Tools
+  src_toml = """
+    [project]
+    name = "sources-e2e"
+    default_env = "local"
+
+    [env.local]
+    db = { Lake = "sqlite://sources.sqlite" }
+    virtual_env = "prod"
+    auth = "off"
+
+    [source.raw_events]
+    kind = "file"
+    path = "data/events.csv"
+    write_mode = "merge"
+    primary_key = "id"
+    cursor_field = "updated_at"
+    drift_policy = "quarantine"
+    schema = { id = "text", updated_at = "text", amount = "float" }
+    """
+  src_files = Files.in_memory({
+    ".danaflow/public/manifest.json": manifest_json,
+    ".danaflow/public/static/app-1.js": "console.log('danaflow');",
+    ".danaflow/public/static/app-1.css": "body{}",
+    "danaflow.toml": src_toml,
+    "sources.sqlite": "sqlite"
+  })
+  sync_reply_json = Json.Object({
+    "ok": Json.Boolean(true),
+    "source_key": Json.String("raw_events"),
+    "connector": Json.String("file"),
+    "relation": Json.String("raw_events"),
+    "quarantine_relation": Json.String("raw_events__quarantine"),
+    "dialect": Json.String("sqlite"),
+    "write_mode": Json.String("merge"),
+    "drift_policy": Json.String("quarantine"),
+    "pages_fetched": Json.int(1),
+    "rows_fetched": Json.int(5),
+    "rows_loaded": Json.int(4),
+    "row_count": Json.int(4),
+    "quarantine_rows": Json.int(1),
+    "new_watermark": Json.String("2026-11-29T00:50:00Z"),
+    "schema": Json.Object({"id": Json.String("text"), "updated_at": Json.String("text"), "amount": Json.String("float")}),
+    "drift_events": Json.Array([Json.Object({"kind": Json.String("type_mismatch"), "column": Json.String("amount")})]),
+    "before_row_count": Json.Null,
+    "after_row_count": Json.int(4),
+    "before_columns": Json.Array([]),
+    "after_columns": Json.Array([Json.String("id"), Json.String("updated_at"), Json.String("amount")]),
+    "error": Json.Null
+  }).to_text
+  quar_rows_json = "[{\"_df_source_key\":\"raw_events\",\"_df_quarantine_reason\":\"type_mismatch:amount:expected_float\",\"_df_raw_payload\":\"{\\\"amount\\\":\\\"TBD\\\"}\"}]"
+  quar_sql = "SELECT _df_source_key, _df_run_id, _df_ingested_at, _df_quarantine_reason, _df_raw_payload FROM raw_events__quarantine ORDER BY _df_ingested_at DESC LIMIT 10;"
+  src_cmd = Command.fake(
+    Command.replies([
+      (
+        Command.spec(
+          "python3",
+          [
+            "bin/danaflow-ingest.py",
+            "sync",
+            "--spec-file",
+            ".danaflow/runs/ingest_spec_raw_events_api.json",
+            "--delete-spec"
+          ]
+        ),
+        Command.ok_output(sync_reply_json)
+      ),
+      (
+        Command.spec(
+          "python3",
+          [
+            "bin/danaflow-ingest.py",
+            "sync",
+            "--spec-file",
+            ".danaflow/runs/ingest_spec_raw_events_mcp.json",
+            "--delete-spec"
+          ]
+        ),
+        Command.ok_output(sync_reply_json)
+      ),
+      (
+        Command.spec("sqlite3", ["-json", "sources.sqlite", quar_sql]),
+        Command.ok_output(quar_rows_json)
+      )
+    ])
+  )
+  app_src = ApiTest.start(Main, src_files, src_cmd, clk0, env, SecureRandom.seeded(55))
+
+  src_page = app_src.send(Api.get("/sources").with_header("X-Inertia", "true"))
+  assert src_page.status == 200
+  assert must_page_ok(src_page).component == "SourcesStudio"
+  assert (must_json_ok(src_page).list_at("props.sources") or []).size == 1
+
+  src_api_list = app_src.send(Api.get("/api/sources"))
+  assert src_api_list.status == 200
+  assert (must_json_ok(src_api_list).list_at("sources") or []).size == 1
+
+  src_sync_res = app_src.send(
+    Api.post("/api/sources/raw_events/sync").with_json(Json.Object({}))
+  )
+  assert src_sync_res.status == 200
+  assert must_json_ok(src_sync_res).int_at("rows_loaded") == Some(4)
+  assert must_json_ok(src_sync_res).int_at("quarantine_rows") == Some(1)
+
+  src_quar_res = app_src.send(Api.get("/api/sources/raw_events/quarantine?limit=10"))
+  assert src_quar_res.status == 200
+  assert (must_json_ok(src_quar_res).list_at("rows") or []).size == 1
+
+  src_wm_reset = app_src.send(
+    Api.post("/api/sources/raw_events/reset-watermark").with_json(Json.Object({}))
+  )
+  assert src_wm_reset.status == 200
+  assert must_json_ok(src_wm_reset).text_at("state.watermark") is None
+
+  mcp_ls = app_src.send(Api.post("/mcp").with_json(mcp_call(51, "danaflow_list_sources", Json.Object({}))))
+  assert mcp_ls.status == 200
+  assert (must_json_ok(mcp_ls).list_at("result.structuredContent.sources") or []).size == 1
+
+  mcp_sync = app_src.send(
+    Api.post("/mcp").with_json(
+      mcp_call(52, "danaflow_sync_source", Json.Object({"source_key": Json.String("raw_events")}))
+    )
+  )
+  assert mcp_sync.status == 200
+  assert must_json_ok(mcp_sync).int_at("result.structuredContent.rows_loaded") == Some(4)
+
+  mcp_q = app_src.send(
+    Api.post("/mcp").with_json(
+      mcp_call(
+        53,
+        "danaflow_source_quarantine",
+        Json.Object({"source_key": Json.String("raw_events"), "limit": Json.int(10)})
+      )
+    )
+  )
+  assert mcp_q.status == 200
+  assert (must_json_ok(mcp_q).list_at("result.structuredContent.rows") or []).size == 1
 end

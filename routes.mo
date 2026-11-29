@@ -53,6 +53,13 @@ api_query_metric,
 api_list_dashboards,
 api_save_dashboard,
 api_delete_dashboard,
+SourceCatalogView(..),
+SourcesStudioProps(..),
+show_sources_studio,
+api_list_sources,
+api_sync_source,
+api_reset_source_watermark,
+api_source_quarantine,
 webhook_sensor,
 post_mcp,
 job_scheduler_tick,
@@ -73,6 +80,7 @@ use Command
 use Date
 use Engine.Dag
 use Engine.Executor
+use Engine.Ingest
 use Engine.Introspect{ColumnEdge, ColumnMeta}
 use Engine.Metrics
 use Engine.Runner
@@ -91,6 +99,7 @@ use Store.Schema{
   RunRecord,
   ScheduleRuntimeRecord,
   SearchHitView,
+  SourceStateRecord,
   StageWorldMeta,
   StepRunRecord,
   StoreError,
@@ -201,6 +210,32 @@ struct MetricsStudioProps
   danabook_url: Option(Text)
 end
 
+struct SourceCatalogView
+  key: Text
+  connector: Text
+  description: Text
+  owner: Text
+  group: Text
+  format: Text
+  pagination: Text
+  write_mode: Text
+  primary_key: Option(Text)
+  cursor_field: Option(Text)
+  drift_policy: Text
+  target_table: Text
+  quarantine_table: Text
+  schedule: Option(Text)
+  tags: List(Text)
+  declared_schema_json: Text
+  state: Option(SourceStateRecord)
+end
+
+struct SourcesStudioProps
+  project_name: Text
+  active_env: Text
+  sources: List(SourceCatalogView)
+end
+
 struct LoginProps
   auth_required: Bool
   default_email: Text
@@ -245,6 +280,12 @@ fn contracts() : List(Inertia.PageContract)
     Inertia.page_contract[MetricsStudioProps, SharedProps](
       "MetricsStudio",
       ["/metrics"],
+      Inertia.Of,
+      Inertia.Of
+    ),
+    Inertia.page_contract[SourcesStudioProps, SharedProps](
+      "SourcesStudio",
+      ["/sources"],
       Inertia.Of,
       Inertia.Of
     ),
@@ -413,6 +454,7 @@ fn fallback_assets_ro(_rf: ReadFiles, m: Config.Manifest, plan: Dag.ExecutionPla
         Config.SqlAsset(file: f, dialect: _, db: _): f
         Config.KeelAsset(tool: t, args: args): "#{t} #{args.join(" ")}".trim
         Config.CommandAsset(cmd: c): c
+        Config.SourceAsset(source_key: sk, connector: conn): "source:#{conn}:#{sk}"
       end
       AssetRecord(
         key: a.key,
@@ -1077,6 +1119,243 @@ fn api_delete_dashboard(
       "dashboard.deleted"
     )
   )
+end
+
+fn build_source_catalog(m: Config.Manifest, states: List(SourceStateRecord)) : List(SourceCatalogView)
+  by_k = states.map(fn(st) (st.source_key, st) end).to_map
+  m.sources.map(
+    fn(s)
+      var sch_obj = {}
+      for (ck, cv) in s.schema.entries
+        sch_obj = sch_obj.set(ck, Json.String(cv))
+      end
+      SourceCatalogView(
+        key: s.key,
+        connector: s.connector,
+        description: s.description,
+        owner: s.owner,
+        group: s.group,
+        format: s.format,
+        pagination: s.pagination,
+        write_mode: s.write_mode,
+        primary_key: s.primary_key,
+        cursor_field: s.cursor_field,
+        drift_policy: s.drift_policy,
+        target_table: s.target_table,
+        quarantine_table: s.quarantine_table,
+        schedule: s.schedule,
+        tags: s.tags,
+        declared_schema_json: Json.Object(sch_obj).to_text,
+        state: by_k.get(s.key)
+      )
+    end
+  )
+end
+
+fn source_sync_result_json(r: Ingest.SourceSyncResult) : Json
+  wm_j = case r.new_watermark
+    Some(w): Json.String(w)
+    None: Json.Null
+  end
+  st_j = case r.state_opt
+    Some(st): st.to_json
+    None: Json.Null
+  end
+  Json.Object({
+    "ok": Json.Boolean(r.ok),
+    "source_key": Json.String(r.source_key),
+    "connector": Json.String(r.connector),
+    "relation": Json.String(r.relation),
+    "quarantine_relation": Json.String(r.quarantine_relation),
+    "dialect": Json.String(r.dialect),
+    "write_mode": Json.String(r.write_mode),
+    "drift_policy": Json.String(r.drift_policy),
+    "pages_fetched": Json.int(r.pages_fetched),
+    "rows_fetched": Json.int(r.rows_fetched),
+    "rows_loaded": Json.int(r.rows_loaded),
+    "row_count": Json.int(r.row_count),
+    "quarantine_rows": Json.int(r.quarantine_rows),
+    "new_watermark": wm_j,
+    "schema_json": Json.String(r.schema_json),
+    "drift_events_json": Json.String(r.drift_events_json),
+    "state": st_j
+  })
+end
+
+## `GET /sources` — Declarative Zero-Vendor Ingestion & Schema Drift Studio (`ReadFiles`-only).
+fn show_sources_studio(
+  req: Api.Request,
+  rf: ReadFiles,
+  clock: Clock,
+  env: Env
+) : Result(Api.Response, AppError)
+  principal = case Guard.authenticate_session(req, rf, clock, env)
+    Ok(p): p
+    Error(_): return Ok(Inertia.redirect("/login"))
+  end
+  cfg = try load_inertia_config(rf, env)
+  if Inertia.check_version(req, cfg) is Some(c)
+    return Ok(c)
+  end
+  m = try Config.load_manifest(rf, Runner.manifest_path(env), env).map_error(
+    fn(e) AppServerFailed(reason: Config.config_err_text(e)) end
+  )
+  env_name = Runner.env_name_from_env(env)
+  prof = Config.active_env_profile(m, env_name)
+  dbp = db_path(env)
+  states = if rf.exists?(dbp)
+    try ControlPlane.list_source_states(rf, dbp).map_error(map_store)
+  else
+    []
+  end
+  fk = flash_key(env)
+  (flash, had_f) = Flash.take(req, fk)
+  props = SourcesStudioProps(
+    project_name: m.project.name,
+    active_env: prof.virtual_env,
+    sources: build_source_catalog(m, states)
+  )
+  res = Inertia.render(
+    req,
+    cfg,
+    "SourcesStudio",
+    json_to_obj(props.to_json),
+    make_shared(Some(principal), flash, m.project.name, env)
+  )
+  Ok(Flash.clear_if_present(res, had_f, Guard.secure_cookies?(env)))
+end
+
+## `GET /api/sources` — Lists declared `[source.*]` connectors and MoDB watermark/drift state.
+fn api_list_sources(
+  req: Api.Request,
+  rf: ReadFiles,
+  clock: Clock,
+  env: Env
+) : Result(Api.Response, AppError)
+  _p = try Guard.authorize_request(req, rf, clock, env).map_error(map_guard)
+  m = try Config.load_manifest(rf, Runner.manifest_path(env), env).map_error(
+    fn(e) AppServerFailed(reason: Config.config_err_text(e)) end
+  )
+  env_name = Runner.env_name_from_env(env)
+  prof = Config.active_env_profile(m, env_name)
+  dbp = db_path(env)
+  states = if rf.exists?(dbp)
+    try ControlPlane.list_source_states(rf, dbp).map_error(map_store)
+  else
+    []
+  end
+  Ok(
+    Api.json_response(
+      200,
+      Json.Object({
+        "project": Json.String(m.project.name),
+        "active_env": Json.String(prof.virtual_env),
+        "sources": build_source_catalog(m, states).to_json
+      })
+    )
+  )
+end
+
+## `POST /api/sources/:key/sync` — Runs incremental or full-refresh ingestion + drift policy enforcement.
+fn api_sync_source(
+  req: Api.Request,
+  files: Files,
+  cmd: Command,
+  net: Network,
+  clock: Clock,
+  rng: SecureRandom,
+  env: Env,
+  key: Text
+) : Result(Api.Response, AppError)
+  p = try require_auth_for_mutation(req, files.read_only, clock, env)
+  body = try parse_body(req)
+  m = try Config.load_manifest(files.read_only, Runner.manifest_path(env), env).map_error(
+    fn(e) AppServerFailed(reason: Config.config_err_text(e)) end
+  )
+  _sdef = try (m.sources.find(fn(s) s.key == key end)).or_fail(
+    AppNotFound(reason: "source '#{key}' not found")
+  )
+  full_refresh? = body.bool_at("full_refresh") or false
+  stage? = body.bool_at("stage") or false
+  rid = if stage?: "api_stage_#{rng.bytes(2).to_hex}" else: "api"
+  stage_opt = if stage?: Some("stage_#{rid}") else: None
+  sres = try Ingest.sync_source(
+    files,
+    cmd,
+    net,
+    clock,
+    env,
+    m,
+    key,
+    full_refresh?,
+    stage_opt,
+    rid,
+    p.email
+  ).map_error(fn(e) AppBadRequest(reason: e) end)
+  Ok(publish_ws(Api.json_response(200, source_sync_result_json(sres)), "source.synced"))
+end
+
+## `POST /api/sources/:key/reset-watermark` — Clears incremental watermark for a source.
+fn api_reset_source_watermark(
+  req: Api.Request,
+  files: Files,
+  clock: Clock,
+  env: Env,
+  key: Text
+) : Result(Api.Response, AppError)
+  p = try require_auth_for_mutation(req, files.read_only, clock, env)
+  m = try Config.load_manifest(files.read_only, Runner.manifest_path(env), env).map_error(
+    fn(e) AppServerFailed(reason: Config.config_err_text(e)) end
+  )
+  sdef = try (m.sources.find(fn(s) s.key == key end)).or_fail(
+    AppNotFound(reason: "source '#{key}' not found")
+  )
+  env_name = Runner.env_name_from_env(env)
+  prof = Config.active_env_profile(m, env_name)
+  (_uri, dialect) = Ingest.resolve_source_target_db(m, sdef, env_name)
+  trel = Ingest.resolve_relation_name(prof.virtual_env, sdef.target_table, dialect)
+  qrel = Ingest.resolve_relation_name(prof.virtual_env, sdef.quarantine_table, dialect)
+  st = try ControlPlane.reset_source_watermark(
+    files,
+    db_path(env),
+    clock,
+    sdef.key,
+    sdef.connector,
+    trel,
+    qrel,
+    p.email
+  ).map_error(map_store)
+  Ok(
+    publish_ws(
+      Api.json_response(200, Json.Object({"ok": Json.Boolean(true), "state": st.to_json})),
+      "source.watermark_reset"
+    )
+  )
+end
+
+## `GET /api/sources/:key/quarantine` — Previews quarantined drift rows for a source (`ReadFiles`-only).
+fn api_source_quarantine(
+  req: Api.Request,
+  rf: ReadFiles,
+  cmd: Command,
+  net: Network,
+  clock: Clock,
+  env: Env,
+  key: Text,
+  limit: Option(Text)
+) : Result(Api.Response, AppError)
+  _p = try Guard.authorize_request(req, rf, clock, env).map_error(map_guard)
+  m = try Config.load_manifest(rf, Runner.manifest_path(env), env).map_error(
+    fn(e) AppServerFailed(reason: Config.config_err_text(e)) end
+  )
+  _sdef = try (m.sources.find(fn(s) s.key == key end)).or_fail(
+    AppNotFound(reason: "source '#{key}' not found")
+  )
+  lim = (limit or "").trim.to_int or 50
+  payload = try Ingest.preview_quarantine(rf, cmd, net, env, m, key, lim).map_error(
+    fn(e) AppBadRequest(reason: e) end
+  )
+  Ok(Api.json_response(200, payload))
 end
 
 ## `GET /governance` — Cryptographic Ledger Proof, Policy, Search & Doctor (`ReadFiles`-only).

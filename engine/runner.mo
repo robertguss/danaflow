@@ -473,6 +473,67 @@ fn rollback_env_live(
   Ok(rb)
 end
 
+fn preview_sql_relation(
+  cmd: Command,
+  net: Network,
+  env: Env,
+  uri: Text,
+  dialect: Text,
+  vname: Text
+) : Result(Json, Text)
+  q = "SELECT * FROM #{vname} LIMIT 25;"
+  case sqlite_path_from_uri(uri)
+    Some(sq_path):
+      case Proc.run_proc(cmd, net, env, [], "sqlite3", ["-json", sq_path, q], 10)
+        Ok(out) if out.status == 0:
+          rows_j = case Json.parse(out.stdout)
+            Ok(j): j
+            Error(_): Json.Array([])
+          end
+          Ok(Json.Object({"view": Json.String(vname), "dialect": Json.String(dialect), "rows": rows_j}))
+        Ok(out):
+          Ok(Json.Object({"view": Json.String(vname), "rows": Json.Array([]), "note": Json.String(out.stderr)}))
+        Error(ce):
+          Ok(Json.Object({"view": Json.String(vname), "rows": Json.Array([]), "note": Json.String("#{ce}")}))
+      end
+    None:
+      case Proc.run_proc(
+        cmd,
+        net,
+        env,
+        [],
+        "python3",
+        [Executor.pg_helper_path(env), "query-json", "--uri", uri, "--sql", q],
+        15
+      )
+        Ok(out) if out.status == 0:
+          rows_j = case Json.parse(out.stdout)
+            Ok(j): j
+            Error(_): Json.Array([])
+          end
+          Ok(Json.Object({"view": Json.String(vname), "dialect": Json.String(dialect), "rows": rows_j}))
+        Ok(out):
+          Ok(
+            Json.Object({
+              "view": Json.String(vname),
+              "dialect": Json.String(dialect),
+              "rows": Json.Array([]),
+              "note": Json.String(out.stderr)
+            })
+          )
+        Error(ce):
+          Ok(
+            Json.Object({
+              "view": Json.String(vname),
+              "dialect": Json.String(dialect),
+              "rows": Json.Array([]),
+              "note": Json.String("#{ce}")
+            })
+          )
+      end
+  end
+end
+
 ## Returns bounded, read-only SQL preview rows (or CSV artifact sample) for an asset.
 fn preview_asset_data(
   rf: ReadFiles,
@@ -487,45 +548,27 @@ fn preview_asset_data(
   asset = try m.assets.find(fn(a) a.key == asset_key end).or_fail("asset '#{asset_key}' not found")
   env_name = env_name_from_env(env)
   prof = active_env_profile(m, env_name)
-  (uri, dialect) = resolve_db_uri_and_dialect(m, env_name)
+  (default_uri, default_dialect) = resolve_db_uri_and_dialect(m, env_name)
+  dbs = resolve_db_bindings(m, env_name)
+  uri = case asset.db
+    Some(dn): dbs.get(dn) or default_uri
+    None: default_uri
+  end
+  dialect = if uri.contains?("postgres"): "postgres" else: default_dialect
 
   case asset.kind
     SqlAsset(file: _, dialect: sq_dial, db: _):
       tbl = asset.target_table or asset.key
       vname = Venv.env_view_name(prof.virtual_env, tbl, sq_dial)
-      q = "SELECT * FROM #{vname} LIMIT 25;"
-      case sqlite_path_from_uri(uri)
-        Some(sq_path):
-          case Proc.run_proc(cmd, net, env, [], "sqlite3", ["-json", sq_path, q], 10)
-            Ok(out) if out.status == 0:
-              rows_j = case Json.parse(out.stdout)
-                Ok(j): j
-                Error(_): Json.Array([])
-              end
-              return Ok(Json.Object({"view": Json.String(vname), "dialect": Json.String(dialect), "rows": rows_j}))
-            Ok(out): return Ok(Json.Object({"view": Json.String(vname), "rows": Json.Array([]), "note": Json.String(out.stderr)}))
-            Error(ce): return Ok(Json.Object({"view": Json.String(vname), "rows": Json.Array([]), "note": Json.String("#{ce}")}))
-          end
-        None:
-          case Proc.run_proc(
-            cmd,
-            net,
-            env,
-            [],
-            "python3",
-            [Executor.pg_helper_path(env), "query-json", "--uri", uri, "--sql", q],
-            15
-          )
-            Ok(out) if out.status == 0:
-              rows_j = case Json.parse(out.stdout)
-                Ok(j): j
-                Error(_): Json.Array([])
-              end
-              return Ok(Json.Object({"view": Json.String(vname), "dialect": Json.String(dialect), "rows": rows_j}))
-            Ok(out): return Ok(Json.Object({"view": Json.String(vname), "dialect": Json.String(dialect), "rows": Json.Array([]), "note": Json.String(out.stderr)}))
-            Error(ce): return Ok(Json.Object({"view": Json.String(vname), "dialect": Json.String(dialect), "rows": Json.Array([]), "note": Json.String("#{ce}")}))
-          end
+      preview_sql_relation(cmd, net, env, uri, dialect, vname)
+    SourceAsset(source_key: _, connector: _):
+      tbl = asset.target_table or asset.key
+      vname = if tbl.contains?(".")
+        tbl
+      else
+        Venv.env_view_name(prof.virtual_env, tbl, dialect)
       end
+      preview_sql_relation(cmd, net, env, uri, dialect, vname)
     DanaAsset(file: _, allow_export: _, dialect: _) | KeelAsset(tool: _, args: _) | CommandAsset(cmd: _):
       Ok(Json.Object({
         "asset": Json.String(asset.key),

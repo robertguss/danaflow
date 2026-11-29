@@ -8,6 +8,7 @@ import Login from "../pages/Login";
 import MetricsStudio from "../pages/MetricsStudio";
 import RunsTimeline from "../pages/RunsTimeline";
 import SchedulesSensors from "../pages/SchedulesSensors";
+import SourcesStudio from "../pages/SourcesStudio";
 import type {
   AssetDetailPageProps,
   AssetGraphPageProps,
@@ -17,6 +18,7 @@ import type {
   RunsTimelinePageProps,
   SchedulesSensorsPageProps,
   SharedProps,
+  SourcesStudioPageProps,
 } from "../arvo.gen";
 
 vi.mock("@inertiajs/react", () => ({
@@ -459,5 +461,125 @@ describe("DanaFlow Inertia pages", () => {
         ([url, init]) => String(url) === "/api/dashboards" && (init as RequestInit)?.method === "POST",
       ),
     ).toBe(true);
+  });
+
+  it("renders SourcesStudio, triggers Sync Now, displays drift stats, and opens Quarantine Inspector", async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === "/api/sources/raw_scholarships/sync" && init?.method === "POST") {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            source_key: "raw_scholarships",
+            connector: "file",
+            relation: "raw_scholarships",
+            quarantine_relation: "raw_scholarships__quarantine",
+            rows_loaded: 5,
+            quarantine_rows: 1,
+            state: {
+              source_key: "raw_scholarships",
+              connector: "file",
+              target_relation: "raw_scholarships",
+              quarantine_relation: "raw_scholarships__quarantine",
+              watermark: null,
+              schema_json: JSON.stringify({
+                scholarship_id: "text",
+                student_id: "text",
+                term: "text",
+                amount: "float",
+              }),
+              last_drift_events_json: JSON.stringify([
+                {
+                  kind: "type_mismatch",
+                  column: "amount",
+                  detail: "quarantined invalid float on 'amount'",
+                },
+              ]),
+              last_rows_loaded: 5,
+              last_quarantine_rows: 1,
+              total_quarantine_rows: 1,
+              last_sync_status: "succeeded",
+              last_error: null,
+              last_run_id: "sync_1",
+              last_synced_at: "2026-11-29T01:05:00Z",
+              updated_at: "2026-11-29T01:05:00Z",
+            },
+          }),
+        } as Response;
+      }
+      if (url.startsWith("/api/sources/raw_scholarships/quarantine")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            source_key: "raw_scholarships",
+            quarantine_relation: "raw_scholarships__quarantine",
+            dialect: "sqlite",
+            rows: [
+              {
+                _df_source_key: "raw_scholarships",
+                _df_run_id: "sync_1",
+                _df_ingested_at: "2026-11-29T01:05:00Z",
+                _df_quarantine_reason: "type_mismatch:amount:expected_float",
+                _df_raw_payload: JSON.stringify({ scholarship_id: "S-999", amount: "TBD" }),
+              },
+            ],
+          }),
+        } as Response;
+      }
+      return { ok: true, status: 200, json: async () => ({}) } as Response;
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const sourcesProps: SourcesStudioPageProps = {
+      ...sharedBase,
+      project_name: "academy-lake",
+      active_env: "prod",
+      sources: [
+        {
+          key: "raw_scholarships",
+          connector: "file",
+          description: "Scholarship awards CSV with schema drift quarantine",
+          owner: "data-eng",
+          group: "ingest",
+          format: "csv",
+          pagination: "none",
+          write_mode: "replace",
+          primary_key: null,
+          cursor_field: null,
+          drift_policy: "quarantine",
+          target_table: "raw_scholarships",
+          quarantine_table: "raw_scholarships__quarantine",
+          schedule: null,
+          tags: ["financial-aid"],
+          declared_schema_json: JSON.stringify({
+            scholarship_id: "text",
+            student_id: "text",
+            term: "text",
+            amount: "float",
+          }),
+          state: null,
+        },
+      ],
+    };
+
+    render(<SourcesStudio {...sourcesProps} />);
+    expect(screen.getByText(/Declarative Ingestion & Schema Drift Studio/)).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "raw_scholarships" })).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Sync Now" }));
+    await waitFor(() => {
+      expect(screen.getByText(/Synced raw_scholarships -> raw_scholarships: 5 loaded, 1 quarantined/)).toBeTruthy();
+    });
+    expect(screen.getByText("Recent Schema Drift Events")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Inspect Quarantine" }));
+    await waitFor(() => {
+      expect(screen.getByTestId("quarantine-inspector")).toBeTruthy();
+    });
+    expect(screen.getByText("type_mismatch:amount:expected_float")).toBeTruthy();
+    expect(screen.getByText(/\{"scholarship_id":"S-999","amount":"TBD"\}/)).toBeTruthy();
   });
 });

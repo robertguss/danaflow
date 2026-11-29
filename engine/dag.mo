@@ -79,6 +79,7 @@ fn asset_source_file(kind: AssetKind) : Option(Text)
     SqlAsset(file: f, dialect: _, db: _): Some(f)
     KeelAsset(tool: _, args: _): None
     CommandAsset(cmd: _): None
+    SourceAsset(source_key: _, connector: _): None
   end
 end
 

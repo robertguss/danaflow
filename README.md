@@ -56,4 +56,32 @@ certified = true
 - **CLI Commands:**
   - `danaflow metrics [MANIFEST]` — list declared metrics and effective policy thresholds.
   - `danaflow query <METRIC> [MANIFEST] [--by d1,d2] [--where col=val] [--limit N] [--venv NAME]` — run governed SQL queries against SQLite or PostgreSQL Virtual Environments.
-- **MCP 2025-03-26 (21 tools, 5 resources):** Includes `danaflow_list_metrics`, `danaflow_query_metric`, `danaflow_list_dashboards`, and resource `danaflow://metrics`.
+- **MCP 2025-03-26 (24 tools, 6 resources):** Includes metrics (`danaflow_list_metrics`, `danaflow_query_metric`, `danaflow_list_dashboards`, resource `danaflow://metrics`) and ingestion sources (`danaflow_list_sources`, `danaflow_sync_source`, `danaflow_source_quarantine`, resource `danaflow://sources`).
+
+## Declarative Zero-Vendor Ingestion & Schema Drift Quarantine
+
+Replace third-party SaaS ELT connectors directly in `danaflow.toml` with `[source.*]` blocks:
+
+```toml
+[source.api_events]
+kind = "rest"
+url = "https://api.example.com/events"
+headers = { Authorization = "Bearer ${EVENTS_API_TOKEN}" }
+pagination = "cursor"
+next_cursor_path = "meta.next_cursor"
+write_mode = "merge"
+primary_key = "id"
+cursor_field = "updated_at"
+drift_policy = "quarantine"
+schema = { id = "text", updated_at = "text", amount = "float" }
+```
+
+- **Three Zero-Dependency Connectors (`bin/danaflow-ingest.py`):**
+  - `kind = "rest"`: REST JSON / JSONL / CSV endpoints with `none | page | offset | cursor` pagination, `${VAR}` header secret injection (auto-redacted), and cursor watermark pushdown.
+  - `kind = "file"`: Local or HTTP(S) CSV, JSON, and JSONL files with auto-detection and nested `records_path`.
+  - `kind = "sql"`: Cross-database incremental replication between SQLite and PostgreSQL (`pg_wire` v3).
+- **Schema Drift Policies (`strict | evolve | quarantine`):**
+  - `strict`: Rejects unexpected/dropped columns or bad types before any write, leaving prior watermarks untouched.
+  - `evolve`: Automatically executes `ALTER TABLE ADD COLUMN` / type widening when new fields arrive.
+  - `quarantine`: Loads valid records into `target_table` and routes malformed/drifted payloads to `<table>__quarantine` for audit inspection.
+- **Interactive Sources & Drift Studio (`GET /sources`) + CLI:** Inspect watermarks, drift events, and quarantined payloads in the UI or via `danaflow sources`, `danaflow sync <SOURCE> [--full-refresh] [--stage]`, and `danaflow quarantine <SOURCE> [--limit N]`.

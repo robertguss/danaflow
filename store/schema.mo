@@ -15,6 +15,7 @@ alerts_bucket,
 worlds_meta_bucket,
 users_bucket,
 dashboards_bucket,
+sources_bucket,
 counters_bucket,
 AssetRecord(..),
 RunRecord(..),
@@ -28,6 +29,7 @@ AlertReceipt(..),
 StageWorldMeta(..),
 AdminUserRecord(..),
 DashboardCardRecord(..),
+SourceStateRecord(..),
 AuditItem(..),
 SearchHitView(..),
 WorldStageDiffArgs(..),
@@ -54,6 +56,7 @@ alerts_table,
 worlds_meta_table,
 users_table,
 dashboards_table,
+sources_table,
 counters_table,
 ledger_schema,
 search_fts_index,
@@ -82,6 +85,7 @@ alerts_bucket = "df_alerts"
 worlds_meta_bucket = "df_worlds_meta"
 users_bucket = "df_users"
 dashboards_bucket = "df_dashboards"
+sources_bucket = "df_sources"
 counters_bucket = "df_counters"
 
 ## Resolves control-plane MoDB file path (`DANAFLOW_DB_PATH` or `.danaflow/danaflow.modb`).
@@ -277,6 +281,24 @@ struct DashboardCardRecord
   created_at: Text
 end
 
+struct SourceStateRecord
+  source_key: Text
+  connector: Text
+  target_relation: Text
+  quarantine_relation: Text
+  watermark: Option(Text)
+  schema_json: Text
+  last_drift_events_json: Text
+  last_rows_loaded: Int
+  last_quarantine_rows: Int
+  total_quarantine_rows: Int
+  last_sync_status: Text
+  last_error: Option(Text)
+  last_run_id: Option(Text)
+  last_synced_at: Option(Text)
+  updated_at: Text
+end
+
 struct AuditItem
   seq: Int
   principal: Text
@@ -412,6 +434,10 @@ end
 
 fn dashboards_table() : Table.Table(Text, DashboardCardRecord)
   Table.text_key[DashboardCardRecord](dashboards_bucket)
+end
+
+fn sources_table() : Table.Table(Text, SourceStateRecord)
+  Table.text_key[SourceStateRecord](sources_bucket)
 end
 
 fn counters_table() : Table.Table(Text, Int)

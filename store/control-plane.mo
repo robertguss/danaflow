@@ -53,7 +53,11 @@ record_alert,
 ensure_admin_user,
 list_dashboards,
 save_dashboard_card,
-delete_dashboard_card
+delete_dashboard_card,
+list_source_states,
+get_source_state,
+record_source_sync,
+reset_source_watermark
 
 use Arvo.Modb.Search
 use Engine.Cron
@@ -80,6 +84,7 @@ use Store.Schema{
   RunRecord,
   ScheduleRuntimeRecord,
   SearchHitView,
+  SourceStateRecord,
   StageWorldMeta,
   StepRunRecord,
   StoreError,
@@ -104,6 +109,7 @@ use Store.Schema{
   schedule_key,
   schedules_table,
   search_fts_index,
+  sources_table,
   step_fts_doc,
   step_key,
   step_runs_table,
@@ -338,6 +344,7 @@ fn asset_source_path(a: AssetDef) : Text
     Config.SqlAsset(file: f, dialect: _, db: _): f
     Config.KeelAsset(tool: t, args: args): "#{t} #{args.join(" ")}".trim
     Config.CommandAsset(cmd: c): c
+    Config.SourceAsset(source_key: sk, connector: conn): "source:#{conn}:#{sk}"
   end
 end
 
@@ -2889,6 +2896,232 @@ fn delete_dashboard_card(
   )
 end
 
+## Lists all persisted source watermark & drift state records sorted by source_key (`ReadFiles`-only).
+fn list_source_states(rf: ReadFiles, path: Text) : Result(List(SourceStateRecord), StoreError)
+  return Ok([]) if not rf.exists?(path)
+  rows = try Ledger.read_locked(
+    rf,
+    path,
+    ledger_schema(),
+    map_ledger,
+    fn(db)
+      pairs = try Table.all(Ledger.store(db), sources_table()).map_error(map_table)
+      Ok(pairs.map(fn(p) p.1 end))
+    end
+  )
+  Ok(rows.sort_by(fn(s) s.source_key end))
+end
+
+## Fetches persisted ingestion state for one `[source.*]` key (`ReadFiles`-only).
+fn get_source_state(rf: ReadFiles, path: Text, key: Text) : Result(Option(SourceStateRecord), StoreError)
+  return Ok(None) if not rf.exists?(path)
+  clean_k = key.trim
+  Ledger.read_locked(
+    rf,
+    path,
+    ledger_schema(),
+    map_ledger,
+    fn(db)
+      Table.get(Ledger.store(db), sources_table(), clean_k).map_error(map_table)
+    end
+  )
+end
+
+## Persists ingestion watermark, evolved schema, drift events, and quarantine stats into MoDB.
+fn record_source_sync(
+  files: Files,
+  path: Text,
+  clock: Clock,
+  source_key: Text,
+  connector: Text,
+  target_relation: Text,
+  quarantine_relation: Text,
+  watermark_opt: Option(Text),
+  schema_json: Text,
+  drift_events_json: Text,
+  rows_loaded: Int,
+  quarantine_rows: Int,
+  ok?: Bool,
+  err_opt: Option(Text),
+  run_id_opt: Option(Text),
+  principal: Text
+) : Result(SourceStateRecord, StoreError)
+  clean_k = source_key.trim
+  return Error(Schema.StoreBadInput(reason: "source_key is required")) if clean_k.empty?
+  now = clock.now
+  now_txt = now.to_text
+
+  Ledger.locked(
+    files,
+    path,
+    ledger_schema(),
+    now,
+    map_ledger,
+    fn(db)
+      prev_opt = try Table.get(Ledger.store(db), sources_table(), clean_k).map_error(map_table)
+      prev_total = case prev_opt
+        Some(p): p.total_quarantine_rows
+        None: 0
+      end
+      next_wm = if ok?
+        case watermark_opt
+          Some(w) if not w.trim.empty?: Some(w.trim)
+          Some(_) | None:
+            case prev_opt
+              Some(p): p.watermark
+              None: None
+            end
+        end
+      else
+        case prev_opt
+          Some(p): p.watermark
+          None: None
+        end
+      end
+      next_schema = if schema_json.trim.empty? or schema_json.trim == "{}"
+        case prev_opt
+          Some(p): if p.schema_json.trim.empty?: "{}" else: p.schema_json
+          None: "{}"
+        end
+      else
+        schema_json.trim
+      end
+      next_drift = if drift_events_json.trim.empty?: "[]" else: drift_events_json.trim
+      last_ok_at = if ok?
+        Some(now_txt)
+      else
+        case prev_opt
+          Some(p): p.last_synced_at
+          None: None
+        end
+      end
+      rec = SourceStateRecord(
+        source_key: clean_k,
+        connector: connector,
+        target_relation: target_relation,
+        quarantine_relation: quarantine_relation,
+        watermark: next_wm,
+        schema_json: next_schema,
+        last_drift_events_json: next_drift,
+        last_rows_loaded: rows_loaded,
+        last_quarantine_rows: quarantine_rows,
+        total_quarantine_rows: prev_total + (if quarantine_rows > 0: quarantine_rows else: 0),
+        last_sync_status: if ok?: "succeeded" else: "failed",
+        last_error: err_opt,
+        last_run_id: run_id_opt,
+        last_synced_at: last_ok_at,
+        updated_at: now_txt
+      )
+      meta = Ledger.WriteMeta(
+        principal: principal,
+        action: "source.sync",
+        reason: "source '#{clean_k}' sync (#{rec.last_sync_status})",
+        at: now
+      )
+      (_db2, out) = try Ledger.transact(
+        db,
+        meta,
+        "source.sync #{clean_k}: loaded=#{rows_loaded}, quarantined=#{quarantine_rows}",
+        Json.Object({
+          "source_key": Json.String(clean_k),
+          "status": Json.String(rec.last_sync_status),
+          "rows_loaded": Json.int(rows_loaded),
+          "quarantine_rows": Json.int(quarantine_rows)
+        }),
+        map_ledger,
+        fn(tx)
+          t1 = try Table.put(tx, sources_table(), clean_k, rec).map_error(map_table)
+          Ok((t1, rec))
+        end
+      )
+      Ok(out)
+    end
+  )
+end
+
+## Clears a source's stored incremental watermark so the next sync re-fetches cleanly.
+fn reset_source_watermark(
+  files: Files,
+  path: Text,
+  clock: Clock,
+  source_key: Text,
+  connector: Text,
+  target_relation: Text,
+  quarantine_relation: Text,
+  principal: Text
+) : Result(SourceStateRecord, StoreError)
+  clean_k = source_key.trim
+  return Error(Schema.StoreBadInput(reason: "source_key is required")) if clean_k.empty?
+  now = clock.now
+  now_txt = now.to_text
+  Ledger.locked(
+    files,
+    path,
+    ledger_schema(),
+    now,
+    map_ledger,
+    fn(db)
+      prev_opt = try Table.get(Ledger.store(db), sources_table(), clean_k).map_error(map_table)
+      rec = case prev_opt
+        Some(p):
+          SourceStateRecord(
+            source_key: p.source_key,
+            connector: p.connector,
+            target_relation: p.target_relation,
+            quarantine_relation: p.quarantine_relation,
+            watermark: None,
+            schema_json: p.schema_json,
+            last_drift_events_json: p.last_drift_events_json,
+            last_rows_loaded: p.last_rows_loaded,
+            last_quarantine_rows: p.last_quarantine_rows,
+            total_quarantine_rows: p.total_quarantine_rows,
+            last_sync_status: p.last_sync_status,
+            last_error: p.last_error,
+            last_run_id: p.last_run_id,
+            last_synced_at: p.last_synced_at,
+            updated_at: now_txt
+          )
+        None:
+          SourceStateRecord(
+            source_key: clean_k,
+            connector: connector,
+            target_relation: target_relation,
+            quarantine_relation: quarantine_relation,
+            watermark: None,
+            schema_json: "{}",
+            last_drift_events_json: "[]",
+            last_rows_loaded: 0,
+            last_quarantine_rows: 0,
+            total_quarantine_rows: 0,
+            last_sync_status: "never",
+            last_error: None,
+            last_run_id: None,
+            last_synced_at: None,
+            updated_at: now_txt
+          )
+      end
+      meta = Ledger.WriteMeta(
+        principal: principal,
+        action: "source.watermark_reset",
+        reason: "reset incremental watermark for '#{clean_k}'",
+        at: now
+      )
+      (_db2, out) = try Ledger.transact(
+        db,
+        meta,
+        "reset watermark for '#{clean_k}'",
+        Json.Object({"source_key": Json.String(clean_k)}),
+        map_ledger,
+        fn(tx)
+          t1 = try Table.put(tx, sources_table(), clean_k, rec).map_error(map_table)
+          Ok((t1, rec))
+        end
+      )
+      Ok(out)
+    end
+  )
+end
+
 fn must_ok_cp(res: Result(T, StoreError)) : T
   case res
     Ok(v): v
@@ -2999,6 +3232,69 @@ test "ControlPlane sync, wave claim/complete, crash recovery, Virtual Env rollba
   assert (listed.first or stop "card").title == "GPA by Term"
   assert must_ok_cp(delete_dashboard_card(files, dbp, clock, card.id, "admin"))
   assert must_ok_cp(list_dashboards(files.read_only, dbp)).empty?
+
+  # Source ingestion state & watermark persistence + reset
+  s1 = must_ok_cp(
+    record_source_sync(
+      files,
+      dbp,
+      clock,
+      "api_events",
+      "rest",
+      "prod.api_events",
+      "prod.api_events__quarantine",
+      Some("2026-11-28T10:00:00Z"),
+      "{\"id\":\"text\",\"amount\":\"float\"}",
+      "[{\"kind\":\"type_mismatch\",\"column\":\"amount\"}]",
+      15,
+      2,
+      true,
+      None,
+      Some(run1.id),
+      "admin"
+    )
+  )
+  assert s1.watermark == Some("2026-11-28T10:00:00Z")
+  assert s1.total_quarantine_rows == 2
+
+  # Failed sync preserves previous watermark and increments zero additional quarantine rows
+  s2 = must_ok_cp(
+    record_source_sync(
+      files,
+      dbp,
+      clock,
+      "api_events",
+      "rest",
+      "prod.api_events",
+      "prod.api_events__quarantine",
+      None,
+      "{}",
+      "[]",
+      0,
+      0,
+      false,
+      Some("strict drift error"),
+      Some(run1.id),
+      "admin"
+    )
+  )
+  assert s2.watermark == Some("2026-11-28T10:00:00Z")
+  assert s2.last_sync_status == "failed"
+  assert must_ok_cp(list_source_states(files.read_only, dbp)).size == 1
+
+  s3 = must_ok_cp(
+    reset_source_watermark(
+      files,
+      dbp,
+      clock,
+      "api_events",
+      "rest",
+      "prod.api_events",
+      "prod.api_events__quarantine",
+      "admin"
+    )
+  )
+  assert s3.watermark is None
 end
 
 test "ControlPlane sync_manifest is idempotent, preserves cached introspection, and snapshots match"

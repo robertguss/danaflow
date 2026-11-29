@@ -14,6 +14,7 @@ use Engine.Alerts
 use Engine.Anomaly
 use Engine.Dag
 use Engine.Diff
+use Engine.Ingest
 use Engine.Introspect
 use Engine.Proc
 use Engine.Scrub
@@ -374,8 +375,10 @@ fn run_attached_checks(
     res = if chk.kind == "dana_test"
       src_file = case asset.kind
         DanaAsset(file: f, allow_export: _, dialect: _): f
-        SqlAsset(file: f, dialect: _, db: _) | KeelAsset(tool: f, args: _) | CommandAsset(cmd: f):
-          f
+        SqlAsset(file: f, dialect: _, db: _) | KeelAsset(tool: f, args: _) | CommandAsset(cmd: f) | SourceAsset(
+          source_key: f,
+          connector: _
+        ): f
       end
       var targs = ["test"]
       case m.project.policy
@@ -398,7 +401,8 @@ fn run_attached_checks(
           )
         DanaAsset(file: f, allow_export: _, dialect: _) | KeelAsset(tool: f, args: _) | CommandAsset(
           cmd: f
-        ): run_wrapped_command(cmd, net, env, wrapper, "sqlkeel", ["check", "--format", "json", f], 60)
+        ) | SourceAsset(source_key: f, connector: _):
+          run_wrapped_command(cmd, net, env, wrapper, "sqlkeel", ["check", "--format", "json", f], 60)
       end
     else
       raw_cmd = (chk.cmd or "true").trim
@@ -648,6 +652,61 @@ fn execute_step(
               exec_ok = false
               out_stderr = "shell command failed: #{ce}"
           end
+        end
+
+      SourceAsset(source_key: sk, connector: _):
+        stage_opt = if is_stage?: Some(target_env_for_sql) else: None
+        case Ingest.sync_source(
+          files,
+          cmd,
+          net,
+          clock,
+          env,
+          m,
+          sk,
+          false,
+          stage_opt,
+          run_rec.id,
+          "executor"
+        )
+          Ok(sres):
+            exit_code = 0
+            exec_ok = true
+            phys_tbl = Some(sres.relation)
+            parsed_rows = Some(sres.row_count)
+            binding_opt = Some(
+              Venv.EnvBinding(
+                asset_key: asset.key,
+                target_table: asset.target_table or asset.key,
+                physical_table: sres.relation,
+                fingerprint: step_rec.fingerprint,
+                materialization: "table"
+              )
+            )
+            out_stdout = Json.Object({
+              "ok": Json.Boolean(true),
+              "source_key": Json.String(sres.source_key),
+              "relation": Json.String(sres.relation),
+              "row_count": Json.int(sres.row_count),
+              "rows_loaded": Json.int(sres.rows_loaded),
+              "quarantine_rows": Json.int(sres.quarantine_rows),
+              "drift_policy": Json.String(sres.drift_policy)
+            }).to_text
+            if is_stage?
+              diff_opt = Some(
+                Diff.build_table_diff_summary(
+                  asset.key,
+                  sres.before_row_count,
+                  sres.after_row_count,
+                  sres.before_columns,
+                  sres.after_columns
+                )
+              )
+            end
+          Error(se):
+            exit_code = 1
+            exec_ok = false
+            out_stderr = se
         end
     end
   end

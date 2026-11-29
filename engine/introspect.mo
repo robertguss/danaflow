@@ -497,6 +497,27 @@ fn introspect_asset(
         explain_text: "",
         column_edges: []
       )
+    SourceAsset(source_key: sk, connector: conn):
+      src_opt = m.sources.find(fn(s) s.key == sk end)
+      (cols, summary) = case src_opt
+        Some(s):
+          cm = s.schema.entries.sort_by(fn(p) p.0 end).map(
+            fn(p) ColumnMeta(name: p.0, ty: p.1, tags: asset.tags, schema_name: s.target_table) end
+          )
+          (cm, "Source (#{conn}, #{s.drift_policy})")
+        None: ([], "Source (#{conn})")
+      end
+      AssetIntrospection(
+        asset_key: asset.key,
+        policy_ok: true,
+        diagnostics: [],
+        columns: cols,
+        privacy_tags: asset.tags,
+        k_anonymity_cleared: asset.tags.empty?,
+        pushdown_summary: summary,
+        explain_text: "",
+        column_edges: []
+      )
   end
 end
 

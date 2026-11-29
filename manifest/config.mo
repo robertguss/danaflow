@@ -9,6 +9,7 @@ AssetCheckSpec(..),
 GuardrailSpec(..),
 SensorDef(..),
 AssetDef(..),
+SourceDef(..),
 MetricDef(..),
 Manifest(..),
 ConfigError(..),
@@ -64,6 +65,7 @@ enum AssetKind
   SqlAsset(file: Text, dialect: Text, db: Text)
   KeelAsset(tool: Text, args: List(Text))
   CommandAsset(cmd: Text)
+  SourceAsset(source_key: Text, connector: Text)
 end
 
 enum MaterializationSpec
@@ -121,6 +123,41 @@ struct AssetDef
   raw_toml_sig: Text
 end
 
+struct SourceDef
+  key: Text
+  connector: Text
+  description: Text
+  owner: Text
+  group: Text
+  url: Option(Text)
+  path: Option(Text)
+  format: Text
+  records_path: Option(Text)
+  headers: Map(Text, Text)
+  pagination: Text
+  page_param: Text
+  next_cursor_path: Option(Text)
+  cursor_param: Option(Text)
+  max_pages: Int
+  source_uri: Option(Text)
+  source_db: Option(Text)
+  source_table: Option(Text)
+  source_query: Option(Text)
+  db: Option(Text)
+  target_table: Text
+  quarantine_table: Text
+  write_mode: Text
+  primary_key: Option(Text)
+  cursor_field: Option(Text)
+  drift_policy: Text
+  schema: Map(Text, Text)
+  schedule: Option(Text)
+  tags: List(Text)
+  retries: Int
+  timeout_sec: Int
+  raw_toml_sig: Text
+end
+
 struct MetricDef
   key: Text
   asset: Text
@@ -144,6 +181,7 @@ struct Manifest
   envs: Map(Text, EnvProfile)
   partitions: Map(Text, PartitionDef)
   assets: List(AssetDef)
+  sources: List(SourceDef)
   sensors: List(SensorDef)
   metrics: List(MetricDef)
   discovered_secret_vars: List(Text)
@@ -169,6 +207,7 @@ fn asset_kind_tag(k: AssetKind) : Text
     SqlAsset(file: _, dialect: _, db: _): "sql"
     KeelAsset(tool: _, args: _): "keel"
     CommandAsset(cmd: _): "cmd"
+    SourceAsset(source_key: _, connector: _): "source"
   end
 end
 
@@ -439,30 +478,9 @@ fn parse_asset(key: Text, tbl: Map(Text, Json)) : Result(AssetDef, ConfigError)
 
   mat = try parse_materialization(key, tbl)
 
-  var checks = []
-  for chk_m in Toml.obj_table_list(tbl, "checks")
-    cname = (Toml.obj_str(chk_m, "name") or "check").trim
-    ckind = (Toml.obj_str(chk_m, "kind") or "cmd").trim
-    ccmd = Toml.obj_str(chk_m, "cmd")
-    cblock = Toml.obj_bool(chk_m, "blocking") or true
-    checks = checks.append(AssetCheckSpec(name: cname, kind: ckind, cmd: ccmd, blocking: cblock))
-  end
-
-  guards = GuardrailSpec(
-    min_rows: Toml.obj_int(tbl, "min_rows"),
-    max_row_drop_pct: Toml.obj_int(tbl, "max_row_drop_pct"),
-    max_null_pct: Toml.obj_int(tbl, "max_null_pct"),
-    max_duration_ms: Toml.obj_int(tbl, "max_duration_ms")
-  )
-
-  timeout_sec = case Toml.obj_int(tbl, "timeout_sec")
-    Some(s): s
-    None:
-      case Toml.obj_str(tbl, "timeout")
-        Some(ts): parse_duration_sec(ts) or 1800
-        None: 1800
-      end
-  end
+  var checks = parse_asset_checks(tbl)
+  guards = parse_guardrails(tbl)
+  timeout_sec = parse_timeout_sec(tbl)
 
   Ok(
     AssetDef(
@@ -488,6 +506,38 @@ fn parse_asset(key: Text, tbl: Map(Text, Json)) : Result(AssetDef, ConfigError)
       raw_toml_sig: Json.Object(tbl).to_text
     )
   )
+end
+
+fn parse_asset_checks(tbl: Map(Text, Json)) : List(AssetCheckSpec)
+  var checks = []
+  for chk_m in Toml.obj_table_list(tbl, "checks")
+    cname = (Toml.obj_str(chk_m, "name") or "check").trim
+    ckind = (Toml.obj_str(chk_m, "kind") or "cmd").trim
+    ccmd = Toml.obj_str(chk_m, "cmd")
+    cblock = Toml.obj_bool(chk_m, "blocking") or true
+    checks = checks.append(AssetCheckSpec(name: cname, kind: ckind, cmd: ccmd, blocking: cblock))
+  end
+  checks
+end
+
+fn parse_guardrails(tbl: Map(Text, Json)) : GuardrailSpec
+  GuardrailSpec(
+    min_rows: Toml.obj_int(tbl, "min_rows"),
+    max_row_drop_pct: Toml.obj_int(tbl, "max_row_drop_pct"),
+    max_null_pct: Toml.obj_int(tbl, "max_null_pct"),
+    max_duration_ms: Toml.obj_int(tbl, "max_duration_ms")
+  )
+end
+
+fn parse_timeout_sec(tbl: Map(Text, Json)) : Int
+  case Toml.obj_int(tbl, "timeout_sec")
+    Some(s): s
+    None:
+      case Toml.obj_str(tbl, "timeout")
+        Some(ts): parse_duration_sec(ts) or 1800
+        None: 1800
+      end
+  end
 end
 
 fn parse_env_profile(
@@ -595,6 +645,330 @@ fn valid_sql_ident?(raw: Text) : Bool
     idx += 1
   end
   true
+end
+
+fn valid_sql_relation?(raw: Text) : Bool
+  s = raw.trim
+  return false if s.empty?
+  parts = s.split(".")
+  return false if parts.size > 2
+  for p in parts
+    return false if not valid_sql_ident?(p)
+  end
+  true
+end
+
+fn opt_nonempty(raw: Option(Text)) : Option(Text)
+  case raw
+    Some(s) if not s.trim.empty?: Some(s.trim)
+    Some(_) | None: None
+  end
+end
+
+fn parse_sources(
+  doc: Map(Text, Json),
+  host_env: Env,
+  existing_asset_keys: List(Text)
+) : Result((List(SourceDef), List(AssetDef), List(Text)), ConfigError)
+  var out_sources = []
+  var synth_assets = []
+  var secret_vars = []
+
+  for (skey, sval) in Toml.obj_table(doc, "source").entries
+    case sval
+      Json.Object(tbl):
+        if not valid_sql_ident?(skey)
+          return Error(ValidationError(reason: "source '#{skey}' has invalid key identifier"))
+        end
+        if existing_asset_keys.contains?(skey)
+          return Error(
+            ValidationError(reason: "source '#{skey}' collides with an existing [asset.#{skey}]")
+          )
+        end
+        conn = case Toml.obj_str(tbl, "kind")
+          Some(k) if not k.trim.empty?: k.trim.ascii_lowercase
+          Some(_) | None: (Toml.obj_str(tbl, "connector") or "").trim.ascii_lowercase
+        end
+        if not ["rest", "file", "sql"].contains?(conn)
+          return Error(
+            ValidationError(reason: "source '#{skey}' kind must be 'rest', 'file', or 'sql' (got '#{conn}')")
+          )
+        end
+
+        (url_opt, url_vars) = case opt_nonempty(Toml.obj_str(tbl, "url"))
+          Some(u_raw):
+            (exp_u, uv) = expand_env_vars(u_raw, host_env)
+            (Some(exp_u.trim), uv)
+          None: (None, [])
+        end
+        secret_vars = secret_vars.concat(url_vars)
+
+        path_opt = opt_nonempty(Toml.obj_str(tbl, "path"))
+
+        var hdrs = {}
+        for (hk, hv) in Toml.obj_str_map(tbl, "headers").entries
+          (exp_h, hvs) = expand_env_vars(hv, host_env)
+          hdrs = hdrs.set(hk, exp_h)
+          secret_vars = secret_vars.concat(hvs)
+        end
+
+        fmt = (Toml.obj_str(tbl, "format") or "auto").trim.ascii_lowercase
+        if not ["auto", "json", "jsonl", "csv"].contains?(fmt)
+          return Error(ValidationError(reason: "source '#{skey}' has unsupported format '#{fmt}'"))
+        end
+
+        pag = (Toml.obj_str(tbl, "pagination") or "none").trim.ascii_lowercase
+        if not ["none", "page", "offset", "cursor"].contains?(pag)
+          return Error(
+            ValidationError(reason: "source '#{skey}' has unsupported pagination '#{pag}'")
+          )
+        end
+
+        pp_default = if pag == "offset"
+          "offset"
+        else if pag == "cursor"
+          "cursor"
+        else
+          "page"
+        end
+        page_param = case opt_nonempty(Toml.obj_str(tbl, "page_param"))
+          Some(pp): pp
+          None: pp_default
+        end
+
+        raw_mp = Toml.obj_int(tbl, "max_pages") or 25
+        max_pages = if raw_mp < 1
+          1
+        else if raw_mp > 500
+          500
+        else
+          raw_mp
+        end
+
+        (src_uri_opt, src_uri_vars) = case opt_nonempty(Toml.obj_str(tbl, "source_uri"))
+          Some(su_raw):
+            (exp_su, suv) = expand_env_vars(su_raw, host_env)
+            (Some(exp_su.trim), suv)
+          None: (None, [])
+        end
+        secret_vars = secret_vars.concat(src_uri_vars)
+
+        src_db_opt = opt_nonempty(Toml.obj_str(tbl, "source_db"))
+        src_tbl_opt = opt_nonempty(Toml.obj_str(tbl, "source_table"))
+        case src_tbl_opt
+          Some(st):
+            if not valid_sql_relation?(st)
+              return Error(
+                ValidationError(reason: "source '#{skey}' has invalid source_table '#{st}'")
+              )
+            end
+          None: Unit
+        end
+
+        src_query_opt = case opt_nonempty(Toml.obj_str(tbl, "source_query"))
+          Some(sq):
+            cleaned_sq = case sq.drop_suffix(";")
+              Some(no_s): no_s.trim
+              None: sq
+            end
+            up_sq = cleaned_sq.ascii_uppercase
+            if not (up_sq.starts_with?("SELECT") or up_sq.starts_with?("WITH"))
+              return Error(
+                ValidationError(reason: "source '#{skey}' source_query must start with SELECT or WITH")
+              )
+            end
+            if cleaned_sq.contains?(";")
+              return Error(
+                ValidationError(reason: "source '#{skey}' source_query cannot contain multiple statements")
+              )
+            end
+            Some(cleaned_sq)
+          None: None
+        end
+
+        if conn == "rest"
+          case url_opt
+            Some(u) if u.starts_with?("http://") or u.starts_with?("https://"): Unit
+            Some(u):
+              return Error(
+                ValidationError(reason: "rest source '#{skey}' url must use http:// or https:// (got '#{u}')")
+              )
+            None:
+              return Error(ValidationError(reason: "rest source '#{skey}' requires url"))
+          end
+        else if conn == "file"
+          if path_opt is None and url_opt is None
+            return Error(ValidationError(reason: "file source '#{skey}' requires path or url"))
+          end
+        else
+          if src_uri_opt is None and src_db_opt is None
+            return Error(
+              ValidationError(reason: "sql source '#{skey}' requires source_uri or source_db")
+            )
+          end
+          if src_tbl_opt is None and src_query_opt is None
+            return Error(
+              ValidationError(reason: "sql source '#{skey}' requires source_table or source_query")
+            )
+          end
+        end
+
+        target_tbl = (Toml.obj_str(tbl, "target_table") or skey).trim
+        if not valid_sql_relation?(target_tbl)
+          return Error(
+            ValidationError(reason: "source '#{skey}' has invalid target_table '#{target_tbl}'")
+          )
+        end
+        quarantine_tbl = (Toml.obj_str(tbl, "quarantine_table") or "#{target_tbl}__quarantine").trim
+        if not valid_sql_relation?(quarantine_tbl)
+          return Error(
+            ValidationError(
+              reason: "source '#{skey}' has invalid quarantine_table '#{quarantine_tbl}'"
+            )
+          )
+        end
+
+        wmode = (Toml.obj_str(tbl, "write_mode") or "replace").trim.ascii_lowercase
+        if not ["replace", "append", "merge"].contains?(wmode)
+          return Error(
+            ValidationError(reason: "source '#{skey}' write_mode must be replace, append, or merge")
+          )
+        end
+        pk_opt = opt_nonempty(Toml.obj_str(tbl, "primary_key"))
+        if wmode == "merge"
+          case pk_opt
+            Some(pk) if valid_sql_ident?(pk): Unit
+            Some(pk):
+              return Error(
+                ValidationError(reason: "source '#{skey}' has invalid primary_key '#{pk}'")
+              )
+            None:
+              return Error(
+                ValidationError(reason: "source '#{skey}' with write_mode='merge' requires primary_key")
+              )
+          end
+        end
+
+        cf_opt = opt_nonempty(Toml.obj_str(tbl, "cursor_field"))
+        case cf_opt
+          Some(cf) if not valid_sql_ident?(cf):
+            return Error(
+              ValidationError(reason: "source '#{skey}' has invalid cursor_field '#{cf}'")
+            )
+          Some(_) | None: Unit
+        end
+
+        drift = (Toml.obj_str(tbl, "drift_policy") or "evolve").trim.ascii_lowercase
+        if not ["strict", "evolve", "quarantine"].contains?(drift)
+          return Error(
+            ValidationError(
+              reason: "source '#{skey}' drift_policy must be strict, evolve, or quarantine"
+            )
+          )
+        end
+
+        var sch_map = {}
+        for (col_raw, ty_raw) in Toml.obj_str_map(tbl, "schema").entries
+          col = col_raw.trim
+          ty = ty_raw.trim.ascii_lowercase
+          if not valid_sql_ident?(col)
+            return Error(
+              ValidationError(reason: "source '#{skey}' schema has invalid column '#{col}'")
+            )
+          end
+          if not ["int", "float", "bool", "text", "json"].contains?(ty)
+            return Error(
+              ValidationError(
+                reason: "source '#{skey}' column '#{col}' has unsupported type '#{ty}' (allowed: int, float, bool, text, json)"
+              )
+            )
+          end
+          sch_map = sch_map.set(col, ty)
+        end
+
+        sched = Toml.obj_str(tbl, "schedule")
+        case sched
+          Some(expr):
+            _pc = try Cron.parse(expr).map_error(
+              fn(e) ValidationError(reason: "source '#{skey}' schedule error: #{e}") end
+            )
+          None: Unit
+        end
+
+        grp = (Toml.obj_str(tbl, "group") or "ingest").trim
+        desc = (Toml.obj_str(tbl, "description") or "").trim
+        own = (Toml.obj_str(tbl, "owner") or "").trim
+        db_opt = opt_nonempty(Toml.obj_str(tbl, "db"))
+        tags = Toml.obj_str_list(tbl, "tags")
+        retries = Toml.obj_int(tbl, "retries") or 0
+        tsec = parse_timeout_sec(tbl)
+        raw_sig = Json.Object(tbl).to_text
+
+        sdef = SourceDef(
+          key: skey,
+          connector: conn,
+          description: desc,
+          owner: own,
+          group: grp,
+          url: url_opt,
+          path: path_opt,
+          format: fmt,
+          records_path: opt_nonempty(Toml.obj_str(tbl, "records_path")),
+          headers: hdrs,
+          pagination: pag,
+          page_param: page_param,
+          next_cursor_path: opt_nonempty(Toml.obj_str(tbl, "next_cursor_path")),
+          cursor_param: opt_nonempty(Toml.obj_str(tbl, "cursor_param")),
+          max_pages: max_pages,
+          source_uri: src_uri_opt,
+          source_db: src_db_opt,
+          source_table: src_tbl_opt,
+          source_query: src_query_opt,
+          db: db_opt,
+          target_table: target_tbl,
+          quarantine_table: quarantine_tbl,
+          write_mode: wmode,
+          primary_key: pk_opt,
+          cursor_field: cf_opt,
+          drift_policy: drift,
+          schema: sch_map,
+          schedule: sched,
+          tags: tags,
+          retries: retries,
+          timeout_sec: tsec,
+          raw_toml_sig: raw_sig
+        )
+        out_sources = out_sources.append(sdef)
+
+        synth_assets = synth_assets.append(
+          AssetDef(
+            key: skey,
+            group: grp,
+            description: desc,
+            owner: own,
+            kind: SourceAsset(source_key: skey, connector: conn),
+            deps: [],
+            partitions: None,
+            schedule: sched,
+            materialization: Table,
+            target_table: Some(target_tbl),
+            db: db_opt,
+            checks: parse_asset_checks(tbl),
+            guards: parse_guardrails(tbl),
+            artifacts: Toml.obj_str_list(tbl, "artifacts"),
+            retries: retries,
+            retry_backoff_sec: Toml.obj_int(tbl, "retry_backoff_sec") or 10,
+            timeout_sec: tsec,
+            concurrency_key: Toml.obj_str(tbl, "concurrency_key"),
+            tags: tags,
+            raw_toml_sig: raw_sig
+          )
+        )
+      Json.Null | Json.Boolean(_) | Json.Number(_) | Json.String(_) | Json.Array(_): Unit
+    end
+  end
+
+  Ok((out_sources.sort_by(fn(s) s.key end), synth_assets, secret_vars.unique))
 end
 
 fn parse_metrics(doc: Map(Text, Json), assets: List(AssetDef)) : Result(List(MetricDef), ConfigError)
@@ -757,7 +1131,13 @@ fn parse_manifest_text(src: Text, host_env: Env) : Result(Manifest, ConfigError)
     end
   end
 
-  sorted_assets = assets.sort_by(fn(a) a.key end)
+  (sources, src_assets, src_secrets) = try parse_sources(
+    doc,
+    host_env,
+    assets.map(fn(a) a.key end)
+  )
+  discovered = discovered.concat(src_secrets)
+  sorted_assets = assets.concat(src_assets).sort_by(fn(a) a.key end)
   metrics = try parse_metrics(doc, sorted_assets)
   Ok(
     Manifest(
@@ -766,6 +1146,7 @@ fn parse_manifest_text(src: Text, host_env: Env) : Result(Manifest, ConfigError)
       envs: envs,
       partitions: parts,
       assets: sorted_assets,
+      sources: sources,
       sensors: parse_sensors(doc),
       metrics: metrics,
       discovered_secret_vars: discovered.unique
@@ -798,6 +1179,7 @@ fn load_manifest(rf: ReadFiles, toml_path: Text, host_env: Env) : Result(Manifes
       envs: m.envs,
       partitions: m.partitions,
       assets: m.assets,
+      sources: m.sources,
       sensors: m.sensors,
       metrics: m.metrics,
       discovered_secret_vars: m.discovered_secret_vars
@@ -1104,4 +1486,75 @@ test "load_manifest handles includes, env expansion, runkeel/dbt import, and sca
     Env.of({})
   )
   assert bad_dim is Error(_)
+
+  # Declarative [source.*] parsing, secret discovery, DAG synthesis, and rejections
+  m_with_sources = case parse_manifest_text(
+    """
+    [project]
+    name = "sources-test"
+
+    [source.api_events]
+    kind = "rest"
+    url = "https://api.example.test/events"
+    headers = { Authorization = "Bearer ${API_KEY}" }
+    pagination = "cursor"
+    next_cursor_path = "meta.next"
+    write_mode = "merge"
+    primary_key = "id"
+    cursor_field = "updated_at"
+    drift_policy = "quarantine"
+    schema = { id = "text", updated_at = "text", amount = "float" }
+
+    [source.raw_csv]
+    kind = "file"
+    path = "data/items.csv"
+    drift_policy = "strict"
+
+    [source.pg_replica]
+    kind = "sql"
+    source_uri = "sqlite://src.db"
+    source_table = "public.orders"
+    write_mode = "append"
+    drift_policy = "evolve"
+
+    [asset.clean_events]
+    sql = "sql/clean_events.sql"
+    deps = ["api_events"]
+
+    [metric.event_total]
+    asset = "api_events"
+    measure = "count"
+    """,
+    Env.of({"API_KEY": "super-secret-token"})
+  )
+    Ok(v): v
+    Error(_): stop "sources manifest"
+  end
+  assert m_with_sources.sources.size == 3
+  assert m_with_sources.assets.size == 4
+  assert m_with_sources.metrics.size == 1
+  assert m_with_sources.discovered_secret_vars.contains?("API_KEY")
+  s_api = m_with_sources.sources.find(fn(s) s.key == "api_events" end) or stop "api_events"
+  assert (s_api.headers.get("Authorization") or "") == "Bearer super-secret-token"
+  assert s_api.quarantine_table == "api_events__quarantine"
+
+  assert parse_manifest_text(
+    "[source.bad_kind]\nkind = \"kafka\"\nurl = \"https://example.com\"\n",
+    Env.of({})
+  ) is Error(_)
+
+  assert parse_manifest_text(
+    "[source.bad_merge]\nkind = \"file\"\npath = \"x.csv\"\nwrite_mode = \"merge\"\n",
+    Env.of({})
+  ) is Error(_)
+
+  assert parse_manifest_text(
+    "[source.bad_drift]\nkind = \"file\"\npath = \"x.csv\"\ndrift_policy = \"ignore\"\n",
+    Env.of({})
+  ) is Error(_)
+
+  assert parse_manifest_text(
+    "[asset.dup]\ncmd = \"true\"\n[source.dup]\nkind = \"file\"\npath = \"x.csv\"\n",
+    Env.of({})
+  ) is Error(_)
 end

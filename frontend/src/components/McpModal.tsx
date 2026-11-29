@@ -28,6 +28,9 @@ const MCP_TOOLS = [
   "danaflow_list_metrics",
   "danaflow_query_metric",
   "danaflow_list_dashboards",
+  "danaflow_list_sources",
+  "danaflow_sync_source",
+  "danaflow_source_quarantine",
 ];
 
 const MCP_RESOURCES = [
@@ -36,6 +39,7 @@ const MCP_RESOURCES = [
   "danaflow://ledger/status",
   "danaflow://policy",
   "danaflow://metrics",
+  "danaflow://sources",
 ];
 
 export default function McpModal({ open, onClose, mcpUrl }: McpModalProps) {

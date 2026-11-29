@@ -9,7 +9,7 @@ features_dir = "specs/features"
 strength_dir = "strength"
 
 [testing]
-public_routes = ["GET /", "GET /assets/:key", "GET /runs", "GET /schedules", "GET /governance", "GET /metrics", "GET /login", "GET /health", "GET /live", "POST /mcp"]
+public_routes = ["GET /", "GET /assets/:key", "GET /runs", "GET /schedules", "GET /governance", "GET /metrics", "GET /sources", "GET /login", "GET /health", "GET /live", "POST /mcp"]
 csrf_exempt_routes = ["POST /mcp", "POST /webhooks/sensor/:name"]
 max_queries_per_get = 10
 sim_tier1_seeds = 200
