@@ -2,6 +2,7 @@ import { Link, router } from "@inertiajs/react";
 import { useState } from "react";
 import type { AssetDetailPageProps } from "../arvo.gen";
 import ControlShell from "../components/ControlShell";
+import OpenInDanaBookButton from "../components/OpenInDanaBookButton";
 import PartitionMatrix from "../components/PartitionMatrix";
 import SparklineCard from "../components/SparklineCard";
 import { jsonHeaders } from "../lib/csrf";
@@ -172,6 +173,7 @@ export default function AssetDetail(props: AssetDetailPageProps) {
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            <OpenInDanaBookButton assetKey={asset.key} />
             {danabookHref ? (
               <a
                 href={danabookHref}
@@ -179,7 +181,7 @@ export default function AssetDetail(props: AssetDetailPageProps) {
                 rel="noreferrer"
                 className="rounded-lg border border-slate-700 px-3 py-2 text-xs text-slate-200 hover:bg-slate-800"
               >
-                Open in DanaBook
+                DanaBook Link ↗
               </a>
             ) : null}
             <button

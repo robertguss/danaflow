@@ -9,7 +9,7 @@ export interface SharedProps {
   flash: { alert: string | null; notice: string | null };
   mcp_url: string;
   project_name: string;
-  user: { display_name: string; email: string; id: string; mode: string; role: string } | null;
+  user: { display_name: string; email: string; id: string; mode: string; role: string; scopes: string[] } | null;
   version: string;
 }
 
@@ -42,15 +42,46 @@ export interface AssetGraphProps {
 
 export type AssetGraphPageProps = AssetGraphProps & SharedProps;
 
+export interface ContractsStudioProps {
+  active_env: string;
+  contracts: ({ accepted_values_json: string; asset: string; blast_radius: { asset_key: string; downstream_assets: string[]; impacted_consumers: string[]; impacted_dashboards: string[]; impacted_metrics: string[]; privacy_tags: string[]; total_impacted_objects: number }; consumers: string[]; description: string; freshness_sla: string | null; freshness_sla_sec: number | null; key: string; max_rows: number | null; min_rows: number | null; not_null: string[]; owner: string; ranges_json: string; schema_json: string; severity: string; state: { age_seconds: number | null; asset_key: string; blast_radius_json: string; checks_failed: number; checks_passed: number; contract_key: string; freshness_ok: boolean; freshness_sla_sec: number | null; last_run_id: string | null; last_verified_at: string; row_count: number | null; severity: string; status: string; verified_by: string; violations_json: string; virtual_env: string } | null; tags: string[]; unique_keys: string[][] })[];
+  ledger_entries: number;
+  ledger_tip_hash: string;
+  ledger_verified: boolean;
+  project_name: string;
+  virtual_envs: ({ active: boolean; bindings_json: string; created_at: string; created_by: string; env_name: string; key: string; promoted_from: string | null; version: number; world_id: string | null })[];
+}
+
+export type ContractsStudioPageProps = ContractsStudioProps & SharedProps;
+
+export interface CopilotStudioProps {
+  active_env: string;
+  breached_contracts: number;
+  failed_runs: number;
+  history: ({ actions_json: string; answer: string; created_at: string; created_by: string; id: string; metric_key: string | null; mode: string; planner_mode: string; question: string; result_json: string; virtual_env: string })[];
+  ledger_tip_hash: string;
+  ledger_verified: boolean;
+  llm_configured: boolean;
+  metrics: ({ asset: string; dimensions: string[]; format: string; key: string; label: string; min_group_size: number; time_dimension: string | null })[];
+  project_name: string;
+  quarantined_sources: number;
+}
+
+export type CopilotStudioPageProps = CopilotStudioProps & SharedProps;
+
 export interface GovernanceAuditProps {
+  api_tokens: ({ created_at: string; expires_at: string | null; id: string; last_used_at: string | null; name: string; prefix: string; revoked_at: string | null; role: string; scopes: string[]; user_id: string })[];
   audit_feed: { action: string; at: string; principal: string; reason: string; seq: number; summary: string }[];
+  bridge_proposals: ({ asset_key: string; cell_id: string; description: string; id: string; kind: string; notebook_id: string; notebook_title: string; proposed_at: string; proposed_by: string; review_note: string | null; reviewed_at: string | null; reviewed_by: string | null; schedule: string | null; source_code: string; source_danabook_url: string | null; status: string; suggested_path: string; tags: string[]; title: string; written_files_json: string })[];
   doctor_json: unknown;
   ledger_entries: number;
   ledger_tip_hash: string;
   ledger_verified: boolean;
   policy_text: string;
+  role_policies: unknown;
   search_hits: { doc_id: string; kind: string; matched_fields: string[]; matched_terms: string[]; score: number; title: string }[];
   search_query: string;
+  users: ({ active: boolean; auth_provider: string; created_at: string; display_name: string; email: string; id: string; last_login_at: string | null; role: string })[];
   virtual_envs: ({ active: boolean; bindings_json: string; created_at: string; created_by: string; env_name: string; key: string; promoted_from: string | null; version: number; world_id: string | null })[];
 }
 
@@ -59,9 +90,23 @@ export type GovernanceAuditPageProps = GovernanceAuditProps & SharedProps;
 export interface LoginProps {
   auth_required: boolean;
   default_email: string;
+  oidc_enabled: boolean;
+  oidc_provider: string | null;
 }
 
 export type LoginPageProps = LoginProps & SharedProps;
+
+export interface MetricsStudioProps {
+  active_env: string;
+  danabook_url: string | null;
+  dashboards: { chart_type: string; created_at: string; created_by: string; dimensions: string[]; filters_json: string; id: string; limit: number; metric_key: string; title: string }[];
+  metrics: ({ asset: string; certified: boolean; dimensions: string[]; effective_min_group_size: number; format: string; key: string; label: string; measure: string; min_group_size: number; privacy_tags: string[]; time_dimension: string | null })[];
+  policy_min_group_size: number;
+  project_name: string;
+  virtual_envs: ({ active: boolean; bindings_json: string; created_at: string; created_by: string; env_name: string; key: string; promoted_from: string | null; version: number; world_id: string | null })[];
+}
+
+export type MetricsStudioPageProps = MetricsStudioProps & SharedProps;
 
 export interface RunsTimelineProps {
   checks: { asset_key: string; blocking: boolean; check_name: string; details_json: string; exit_code: number; key: string; kind: string; passed: boolean; recorded_at: string; run_id: string; summary: string }[];
@@ -81,190 +126,13 @@ export interface SchedulesSensorsProps {
 
 export type SchedulesSensorsPageProps = SchedulesSensorsProps & SharedProps;
 
-export interface MetricCatalogView {
-  key: string;
-  label: string;
-  asset: string;
-  measure: string;
-  format: string;
-  dimensions: string[];
-  time_dimension: string | null;
-  min_group_size: number;
-  effective_min_group_size: number;
-  privacy_tags: string[];
-  certified: boolean;
-}
-
-export interface DashboardCardRecord {
-  id: string;
-  title: string;
-  metric_key: string;
-  dimensions: string[];
-  filters_json: string;
-  chart_type: string;
-  limit: number;
-  created_by: string;
-  created_at: string;
-}
-
-export interface MetricsStudioProps {
-  project_name: string;
-  active_env: string;
-  policy_min_group_size: number;
-  metrics: MetricCatalogView[];
-  dashboards: DashboardCardRecord[];
-  virtual_envs: ({ active: boolean; bindings_json: string; created_at: string; created_by: string; env_name: string; key: string; promoted_from: string | null; version: number; world_id: string | null })[];
-  danabook_url: string | null;
-}
-
-export type MetricsStudioPageProps = MetricsStudioProps & SharedProps;
-
-export interface SourceStateRecord {
-  source_key: string;
-  connector: string;
-  target_relation: string;
-  quarantine_relation: string;
-  watermark: string | null;
-  schema_json: string;
-  last_drift_events_json: string;
-  last_rows_loaded: number;
-  last_quarantine_rows: number;
-  total_quarantine_rows: number;
-  last_sync_status: string;
-  last_error: string | null;
-  last_run_id: string | null;
-  last_synced_at: string | null;
-  updated_at: string;
-}
-
-export interface SourceCatalogView {
-  key: string;
-  connector: string;
-  description: string;
-  owner: string;
-  group: string;
-  format: string;
-  pagination: string;
-  write_mode: string;
-  primary_key: string | null;
-  cursor_field: string | null;
-  drift_policy: string;
-  target_table: string;
-  quarantine_table: string;
-  schedule: string | null;
-  tags: string[];
-  declared_schema_json: string;
-  state: SourceStateRecord | null;
-}
-
 export interface SourcesStudioProps {
-  project_name: string;
   active_env: string;
-  sources: SourceCatalogView[];
+  project_name: string;
+  sources: ({ connector: string; cursor_field: string | null; declared_schema_json: string; description: string; drift_policy: string; format: string; group: string; key: string; owner: string; pagination: string; primary_key: string | null; quarantine_table: string; schedule: string | null; state: { connector: string; last_drift_events_json: string; last_error: string | null; last_quarantine_rows: number; last_rows_loaded: number; last_run_id: string | null; last_sync_status: string; last_synced_at: string | null; quarantine_relation: string; schema_json: string; source_key: string; target_relation: string; total_quarantine_rows: number; updated_at: string; watermark: string | null } | null; tags: string[]; target_table: string; write_mode: string })[];
 }
 
 export type SourcesStudioPageProps = SourcesStudioProps & SharedProps;
-
-export interface BlastRadiusSummary {
-  asset_key: string;
-  downstream_assets: string[];
-  impacted_metrics: string[];
-  impacted_dashboards: string[];
-  impacted_consumers: string[];
-  privacy_tags: string[];
-  total_impacted_objects: number;
-}
-
-export interface ContractStatusRecord {
-  contract_key: string;
-  asset_key: string;
-  virtual_env: string;
-  status: string;
-  severity: string;
-  freshness_ok: boolean;
-  age_seconds: number | null;
-  freshness_sla_sec: number | null;
-  row_count: number | null;
-  checks_passed: number;
-  checks_failed: number;
-  violations_json: string;
-  blast_radius_json: string;
-  last_verified_at: string;
-  last_run_id: string | null;
-  verified_by: string;
-}
-
-export interface ContractCatalogView {
-  key: string;
-  asset: string;
-  description: string;
-  owner: string;
-  consumers: string[];
-  severity: string;
-  freshness_sla: string | null;
-  freshness_sla_sec: number | null;
-  min_rows: number | null;
-  max_rows: number | null;
-  not_null: string[];
-  unique_keys: string[][];
-  accepted_values_json: string;
-  ranges_json: string;
-  schema_json: string;
-  tags: string[];
-  state: ContractStatusRecord | null;
-  blast_radius: BlastRadiusSummary;
-}
-
-export interface ContractsStudioProps {
-  project_name: string;
-  active_env: string;
-  ledger_verified: boolean;
-  ledger_tip_hash: string;
-  ledger_entries: number;
-  contracts: ContractCatalogView[];
-  virtual_envs: ({ active: boolean; bindings_json: string; created_at: string; created_by: string; env_name: string; key: string; promoted_from: string | null; version: number; world_id: string | null })[];
-}
-
-export type ContractsStudioPageProps = ContractsStudioProps & SharedProps;
-
-export interface CopilotMessageRecord {
-  id: string;
-  mode: string;
-  question: string;
-  answer: string;
-  planner_mode: string;
-  metric_key: string | null;
-  result_json: string;
-  actions_json: string;
-  virtual_env: string;
-  created_by: string;
-  created_at: string;
-}
-
-export interface CopilotMetricHint {
-  key: string;
-  label: string;
-  asset: string;
-  format: string;
-  dimensions: string[];
-  time_dimension: string | null;
-  min_group_size: number;
-}
-
-export interface CopilotStudioProps {
-  project_name: string;
-  active_env: string;
-  llm_configured: boolean;
-  failed_runs: number;
-  breached_contracts: number;
-  quarantined_sources: number;
-  ledger_verified: boolean;
-  ledger_tip_hash: string;
-  metrics: CopilotMetricHint[];
-  history: CopilotMessageRecord[];
-}
-
-export type CopilotStudioPageProps = CopilotStudioProps & SharedProps;
 
 export interface ArvoPagePropsMap {
   AssetDetail: AssetDetailPageProps;
@@ -280,4 +148,13 @@ export interface ArvoPagePropsMap {
 }
 
 export type ArvoPageName = keyof ArvoPagePropsMap;
+
+export type MetricCatalogView = MetricsStudioProps["metrics"][number];
+export type DashboardCardRecord = MetricsStudioProps["dashboards"][number];
+export type SourceCatalogView = SourcesStudioProps["sources"][number];
+export type SourceStateRecord = NonNullable<SourceCatalogView["state"]>;
+export type ContractCatalogView = ContractsStudioProps["contracts"][number];
+export type ContractStatusRecord = NonNullable<ContractCatalogView["state"]>;
+export type BlastRadiusSummary = ContractCatalogView["blast_radius"];
+export type CopilotMessageRecord = CopilotStudioProps["history"][number];
 

@@ -165,7 +165,7 @@ assert len(assets) > 0, f"expected non-empty assets, got {assets}"
 st_tools, b_tools = call("/mcp", method="POST", headers={**bearer, "Content-Type": "application/json", "Accept": "application/json"}, body=mcp_tools_body)
 assert st_tools == 200, f"expected 200 for /mcp tools/list, got {st_tools}"
 tools = json.loads(b_tools.decode()).get("result", {}).get("tools", [])
-assert len(tools) == 33, f"expected 33 MCP tools, got {len(tools)}"
+assert len(tools) == 35, f"expected 35 MCP tools, got {len(tools)}"
 
 mcp_res_body = json.dumps({"jsonrpc": "2.0", "id": 2, "method": "resources/list", "params": {}}).encode()
 st_res, b_res = call("/mcp", method="POST", headers={**bearer, "Content-Type": "application/json", "Accept": "application/json"}, body=mcp_res_body)

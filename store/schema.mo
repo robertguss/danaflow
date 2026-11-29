@@ -14,6 +14,9 @@ schedules_bucket,
 alerts_bucket,
 worlds_meta_bucket,
 users_bucket,
+user_meta_bucket,
+api_tokens_bucket,
+bridge_proposals_bucket,
 dashboards_bucket,
 sources_bucket,
 contracts_bucket,
@@ -30,6 +33,10 @@ ScheduleRuntimeRecord(..),
 AlertReceipt(..),
 StageWorldMeta(..),
 AdminUserRecord(..),
+UserMetaRecord(..),
+UserView(..),
+ApiTokenView(..),
+BridgeProposalRecord(..),
 DashboardCardRecord(..),
 SourceStateRecord(..),
 ContractStatusRecord(..),
@@ -59,6 +66,9 @@ schedules_table,
 alerts_table,
 worlds_meta_table,
 users_table,
+user_meta_table,
+api_tokens_table,
+bridge_proposals_table,
 dashboards_table,
 sources_table,
 contracts_table,
@@ -71,6 +81,7 @@ run_fts_doc,
 step_fts_doc,
 world_catalog
 
+use Arvo.ApiTokens
 use Arvo.Modb.Search
 use Json
 use Modb.Fts
@@ -90,6 +101,9 @@ schedules_bucket = "df_schedules"
 alerts_bucket = "df_alerts"
 worlds_meta_bucket = "df_worlds_meta"
 users_bucket = "df_users"
+user_meta_bucket = "df_user_meta"
+api_tokens_bucket = "df_api_tokens"
+bridge_proposals_bucket = "df_bridge_proposals"
 dashboards_bucket = "df_dashboards"
 sources_bucket = "df_sources"
 contracts_bucket = "df_contracts"
@@ -275,6 +289,61 @@ struct AdminUserRecord
   role: Text
   password_hash: Text
   created_at: Text
+end
+
+struct UserMetaRecord
+  user_id: Text
+  active: Bool
+  auth_provider: Text
+  oidc_subject: Option(Text)
+  last_login_at: Option(Text)
+end
+
+struct UserView
+  id: Text
+  email: Text
+  display_name: Text
+  role: Text
+  active: Bool
+  auth_provider: Text
+  created_at: Text
+  last_login_at: Option(Text)
+end
+
+struct ApiTokenView
+  id: Text
+  user_id: Text
+  name: Text
+  prefix: Text
+  role: Text
+  scopes: List(Text)
+  created_at: Text
+  expires_at: Option(Text)
+  last_used_at: Option(Text)
+  revoked_at: Option(Text)
+end
+
+struct BridgeProposalRecord
+  id: Text
+  status: Text
+  asset_key: Text
+  kind: Text
+  title: Text
+  description: Text
+  source_code: Text
+  suggested_path: Text
+  tags: List(Text)
+  schedule: Option(Text)
+  notebook_id: Text
+  notebook_title: Text
+  cell_id: Text
+  source_danabook_url: Option(Text)
+  proposed_by: Text
+  proposed_at: Text
+  reviewed_by: Option(Text)
+  reviewed_at: Option(Text)
+  review_note: Option(Text)
+  written_files_json: Text
 end
 
 struct DashboardCardRecord
@@ -471,6 +540,18 @@ end
 
 fn users_table() : Table.Table(Text, AdminUserRecord)
   Table.text_key[AdminUserRecord](users_bucket)
+end
+
+fn user_meta_table() : Table.Table(Text, UserMetaRecord)
+  Table.text_key[UserMetaRecord](user_meta_bucket)
+end
+
+fn api_tokens_table() : Table.Table(Text, ApiTokens.ApiTokenRecord)
+  Table.text_key[ApiTokens.ApiTokenRecord](api_tokens_bucket)
+end
+
+fn bridge_proposals_table() : Table.Table(Text, BridgeProposalRecord)
+  Table.text_key[BridgeProposalRecord](bridge_proposals_bucket)
 end
 
 fn dashboards_table() : Table.Table(Text, DashboardCardRecord)

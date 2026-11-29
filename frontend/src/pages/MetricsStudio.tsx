@@ -6,6 +6,7 @@ import type {
   MetricsStudioPageProps,
 } from "../arvo.gen";
 import ControlShell from "../components/ControlShell";
+import OpenInDanaBookButton from "../components/OpenInDanaBookButton";
 import { jsonHeaders } from "../lib/csrf";
 
 type ChartMode = "bar" | "line" | "kpi" | "table";
@@ -554,16 +555,19 @@ export default function MetricsStudio(props: MetricsStudioPageProps) {
               Certified semantic metrics with compile-time allowlists, Virtual Environment isolation, and FERPA/k-anonymity suppression (policy k &ge; {props.policy_min_group_size}).
             </p>
           </div>
-          {danabookHref ? (
-            <a
-              href={danabookHref}
-              target="_blank"
-              rel="noreferrer"
-              className="rounded-lg border border-sky-700/70 bg-sky-950/50 px-3 py-1.5 text-xs font-medium text-sky-300 hover:bg-sky-900/50"
-            >
-              Open in DanaBook &rarr;
-            </a>
-          ) : null}
+          <div className="flex flex-wrap items-center gap-2">
+            <OpenInDanaBookButton metricKey={selectedMetric?.key} />
+            {danabookHref ? (
+              <a
+                href={danabookHref}
+                target="_blank"
+                rel="noreferrer"
+                className="rounded-lg border border-sky-700/70 bg-sky-950/50 px-3 py-1.5 text-xs font-medium text-sky-300 hover:bg-sky-900/50"
+              >
+                DanaBook Link &rarr;
+              </a>
+            ) : null}
+          </div>
         </div>
 
         {props.metrics.length === 0 ? (

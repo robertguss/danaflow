@@ -122,6 +122,15 @@ export default function ControlShell({
               {connected ? "Live" : "Idle"}
             </span>
 
+            {shared.user ? (
+              <span
+                className="hidden items-center gap-1 rounded-full border border-indigo-700/60 bg-indigo-950/50 px-2.5 py-1 font-mono text-[11px] text-indigo-200 lg:inline-flex"
+                title={`${shared.user.email} (${shared.user.mode})`}
+              >
+                role:{shared.user.role}
+              </span>
+            ) : null}
+
             <button
               type="button"
               onClick={() => void handleReloadManifest()}

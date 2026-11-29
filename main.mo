@@ -4,8 +4,10 @@
 module Main
 
 use Api
+use Arvo.Oidc
 use Arvo.WebTest
 use Auth.Guard
+use Cli.Governance
 use Command
 use Engine.CiDiff
 use Engine.Contracts
@@ -17,6 +19,7 @@ use Engine.Ingest
 use Engine.Metrics
 use Engine.Runner
 use Engine.Venv
+use Http
 use Json
 use Manifest.Config
 use Routes
@@ -39,6 +42,8 @@ api
   get "/login" Routes.show_login
   post "/login" Routes.post_login
   post "/logout" Routes.post_logout
+  get "/auth/oidc/login" Routes.oidc_login
+  get "/auth/oidc/callback" Routes.oidc_callback
 
   get "/" Routes.show_asset_graph
   get "/assets/:key" Routes.show_asset_detail
@@ -91,6 +96,19 @@ api
     post "/copilot/clear" Routes.api_copilot_clear
     post "/ci-diff" Routes.api_ci_diff
     post "/governance/verify-ledger" Routes.api_verify_ledger
+    get "/governance/users" Routes.api_governance_users
+    post "/governance/users" Routes.api_governance_create_user
+    post "/governance/users/:id/role" Routes.api_governance_update_user_role
+    post "/governance/users/:id/status" Routes.api_governance_update_user_status
+    get "/governance/tokens" Routes.api_governance_tokens
+    post "/governance/tokens" Routes.api_governance_mint_token
+    post "/governance/tokens/:id/revoke" Routes.api_governance_revoke_token
+    get "/governance/role-policy/:role" Routes.api_governance_role_policy
+    post "/bridge/open-in-danabook" Routes.api_bridge_open_in_danabook
+    get "/bridge/proposals" Routes.api_bridge_list_proposals
+    post "/bridge/proposals" Routes.api_bridge_create_proposal
+    post "/bridge/proposals/:id/accept" Routes.api_bridge_accept_proposal
+    post "/bridge/proposals/:id/reject" Routes.api_bridge_reject_proposal
     post "/reload" Routes.api_reload_manifest
   end
 
@@ -1184,6 +1202,14 @@ fn main(
     return run_parquet_cmd(raw, files, cmd, net, env, console)
   end
 
+  if sub == "user"
+    return Governance.run_user_cmd(raw, files, clock, rng, env, console)
+  end
+
+  if sub == "token"
+    return Governance.run_token_cmd(raw, files, clock, rng, env, console)
+  end
+
   if sub == "ci-diff"
     e = eff_env(env, raw)
     pr_opt = case flag_val(raw, "--github-pr")
@@ -1476,7 +1502,7 @@ test "DanaFlow contracts, Inertia pages, background wave worker, Stage World pro
   assert init_res.status == 200
   tools_res = app.send(Api.post("/mcp").with_json(mcp_rpc(2, "tools/list", Json.Object({}))))
   assert tools_res.status == 200
-  assert (must_json_ok(tools_res).list_at("result.tools") or []).size == 33
+  assert (must_json_ok(tools_res).list_at("result.tools") or []).size == 35
 
   res_res = app.send(Api.post("/mcp").with_json(mcp_rpc(3, "resources/list", Json.Object({}))))
   assert (must_json_ok(res_res).list_at("result.resources") or []).size == 7
@@ -1993,4 +2019,281 @@ test "DanaFlow contracts, Inertia pages, background wave worker, Stage World pro
     Error(_): ""
   end
   assert rk_written.contains?("keel = \"fetchkeel\"")
+end
+
+test "M10 RBAC, scoped tokens, PII preview blocking, role min_group_size floor, and OIDC flow"
+  manifest_json = "{\"src/main.tsx\":{\"file\":\"static/app-1.js\",\"css\":[\"static/app-1.css\"],\"isEntry\":true}}"
+  m10_toml = """
+    [project]
+    name = "m10-gov"
+    default_env = "prod"
+
+    [rbac.role.analyst]
+    allow_tags = ["public", "internal", "aggregate"]
+    min_group_size = 12
+
+    [env.prod]
+    db = { Lake = "sqlite://m10.sqlite" }
+    virtual_env = "prod"
+    auth = "required"
+
+    [asset.raw_students]
+    sql = "sql/raw_students.sql"
+    dialect = "sqlite"
+    materialization = "table"
+    target_table = "raw_students"
+    tags = ["pii", "ferpa"]
+
+    [metric.student_gpa]
+    asset = "raw_students"
+    label = "Student GPA"
+    measure = "avg"
+    column = "gpa"
+    format = "decimal"
+    min_group_size = 3
+    certified = true
+    """
+  f_m10 = Files.in_memory({
+    ".danaflow/public/manifest.json": manifest_json,
+    ".danaflow/public/static/app-1.js": "console.log('m10');",
+    ".danaflow/public/static/app-1.css": "body{}",
+    "danaflow.toml": m10_toml,
+    "sql/raw_students.sql": "SELECT student_id, gpa FROM src_students;"
+  })
+  rel = Venv.env_view_name("prod", "raw_students", "sqlite")
+  q_sql = "SELECT AVG(gpa) AS metric_value, COUNT(*) AS group_size FROM #{rel} HAVING COUNT(*) >= 12;"
+  s_sql = "SELECT CASE WHEN COUNT(*) > 0 AND COUNT(*) < 12 THEN 1 ELSE 0 END AS suppressed_groups FROM #{rel};"
+  cmd_m10 = Command.fake(
+    Command.replies([
+      (Command.spec("sqlite3", ["-json", "m10.sqlite", q_sql]), Command.ok_output("[{\"metric_value\":3.55,\"group_size\":22}]")),
+      (Command.spec("sqlite3", ["-json", "m10.sqlite", s_sql]), Command.ok_output("[{\"suppressed_groups\":1}]")),
+      (Command.spec("sqlite3", ["-json", "m10.sqlite", "SELECT * FROM raw_students LIMIT 25;"]), Command.ok_output("[{\"student_id\":\"stu_1\",\"gpa\":3.7}]"))
+    ])
+  )
+  now = Time.parse("2026-11-28T20:30:00Z") or stop "t0"
+  clk = Clock.fixed(now)
+  env_m10 = Env.of({
+    "MO_SERVE_BIND": "0.0.0.0",
+    "ARVO_SECRET_KEY": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    "DANAFLOW_API_TOKEN": "bootstrap_admin_tok",
+    "DANAFLOW_DB_PATH": ".danaflow/danaflow.modb",
+    "DANAFLOW_ENV": "prod"
+  })
+  app = ApiTest.start(Main, f_m10, cmd_m10, clk, env_m10, SecureRandom.seeded(91))
+
+  # 1. Admin creates user & mints viewer/analyst/operator scoped tokens
+  assert app.send(Api.get("/api/assets")).status == 401
+  cu = app.send(
+    Api.post("/api/governance/users").with_bearer("bootstrap_admin_tok").with_json(
+      Json.Object({
+        "email": Json.String("ada@acme.io"),
+        "display_name": Json.String("Ada Analyst"),
+        "role": Json.String("analyst"),
+        "password": Json.String("Pass12345!")
+      })
+    )
+  )
+  assert cu.status == 201
+  u_id = must_json_ok(cu).text_at("user.id") or stop "u_id"
+
+  tv_req = app.send(
+    Api.post("/api/governance/tokens").with_bearer("bootstrap_admin_tok").with_json(
+      Json.Object({"name": Json.String("v-tok"), "prefix": Json.String("df_live"), "role": Json.String("viewer")})
+    )
+  )
+  assert tv_req.status == 201
+  viewer_tok = must_json_ok(tv_req).text_at("plaintext_token") or stop "v_tok"
+
+  ta_req = app.send(
+    Api.post("/api/governance/tokens").with_bearer("bootstrap_admin_tok").with_json(
+      Json.Object({
+        "name": Json.String("a-tok"),
+        "prefix": Json.String("df_agent"),
+        "role": Json.String("analyst"),
+        "user_id": Json.String(u_id)
+      })
+    )
+  )
+  assert ta_req.status == 201
+  ta_json = must_json_ok(ta_req)
+  analyst_tok = ta_json.text_at("plaintext_token") or stop "a_tok"
+  analyst_tid = ta_json.text_at("token.id") or stop "a_tid"
+
+  to_req = app.send(
+    Api.post("/api/governance/tokens").with_bearer("bootstrap_admin_tok").with_json(
+      Json.Object({"name": Json.String("o-tok"), "prefix": Json.String("df_live"), "role": Json.String("operator")})
+    )
+  )
+  assert to_req.status == 201
+  operator_tok = must_json_ok(to_req).text_at("plaintext_token") or stop "o_tok"
+
+  # 2. Viewer permissions
+  assert app.send(Api.get("/api/assets").with_bearer(viewer_tok)).status == 200
+  assert app.send(Api.get("/api/assets/raw_students/preview").with_bearer(viewer_tok)).status == 403
+  assert app.send(
+    Api.post("/api/metrics/query").with_bearer(viewer_tok).with_json(
+      Json.Object({"metric": Json.String("student_gpa")})
+    )
+  ).status == 403
+  assert app.send(Api.get("/api/governance/users").with_bearer(viewer_tok)).status == 403
+
+  # 3. Analyst: PII asset preview blocked by ceiling (403), metric query enforces k>=12 floor (200), MCP write denied (-32003)
+  assert app.send(Api.get("/api/assets/raw_students/preview").with_bearer(analyst_tok)).status == 403
+  mq = app.send(
+    Api.post("/api/metrics/query").with_bearer(analyst_tok).with_json(
+      Json.Object({"metric": Json.String("student_gpa")})
+    )
+  )
+  assert mq.status == 200
+  assert must_json_ok(mq).int_at("min_group_size_enforced") == Some(12)
+  assert app.send(
+    Api.post("/api/materialize").with_bearer(analyst_tok).with_json(Json.Object({}))
+  ).status == 403
+  mcp_read = app.send(
+    Api.post("/mcp").with_bearer(analyst_tok).with_json(
+      mcp_call(101, "danaflow_list_assets", Json.Object({}))
+    )
+  )
+  assert mcp_read.status == 200
+  mcp_write = app.send(
+    Api.post("/mcp").with_bearer(analyst_tok).with_json(
+      mcp_call(102, "danaflow_materialize", Json.Object({}))
+    )
+  )
+  assert must_json_ok(mcp_write).int_at("error.code") == Some(-32003)
+
+  # 4. Operator can preview [pii, ferpa] asset, still denied admin user listing (403)
+  op_prev = app.send(Api.get("/api/assets/raw_students/preview").with_bearer(operator_tok))
+  assert op_prev.status == 200
+  assert app.send(Api.get("/api/governance/users").with_bearer(operator_tok)).status == 403
+
+  # 4b. Two-way Bridge: analyst opens handoff & stages proposal (201), denied accept (403); operator accepts -> synced asset
+  open_dbk = app.send(
+    Api.post("/api/bridge/open-in-danabook").with_bearer(analyst_tok).with_json(
+      Json.Object({"asset_key": Json.String("raw_students")})
+    )
+  )
+  assert open_dbk.status == 200
+  assert must_json_ok(open_dbk).bool_at("connected") == Some(false)
+  assert (must_json_ok(open_dbk).text_at("payload.policy_text") or "").contains?("min_group_size 12")
+
+  prop_create = app.send(
+    Api.post("/api/bridge/proposals").with_bearer(analyst_tok).with_json(
+      Json.Object({
+        "asset_key": Json.String("promoted_mart"),
+        "kind": Json.String("sql"),
+        "title": Json.String("Promoted Student Mart"),
+        "description": Json.String("Cohort count from DanaBook"),
+        "source_code": Json.String("SELECT COUNT(*) AS n FROM raw_students;"),
+        "tags": Json.Array([Json.String("aggregate")]),
+        "notebook_id": Json.String("nb_1"),
+        "notebook_title": Json.String("Student Exploration"),
+        "cell_id": Json.String("c1")
+      })
+    )
+  )
+  assert prop_create.status == 201
+  prop_id = must_json_ok(prop_create).text_at("proposal.id") or stop "prop_id"
+
+  # Analyst cannot accept proposals (403)
+  assert app.send(
+    Api.post("/api/bridge/proposals/#{prop_id}/accept").with_bearer(analyst_tok).with_json(Json.Object({}))
+  ).status == 403
+
+  # Operator accepts -> writes files + syncs manifest into MoDB
+  acc_res = app.send(
+    Api.post("/api/bridge/proposals/#{prop_id}/accept").with_bearer(operator_tok).with_json(
+      Json.Object({"note": Json.String("LGTM")})
+    )
+  )
+  assert acc_res.status == 200
+  assert must_json_ok(acc_res).text_at("proposal.status") == Some("accepted")
+  assert f_m10.read_only.exists?("assets/promoted/promoted_mart.sql")
+  assert f_m10.read_only.exists?("danaflow.promoted.toml")
+  assets_after = app.send(Api.get("/api/assets").with_bearer(viewer_tok))
+  assert (must_json_ok(assets_after).list_at("assets") or []).any?(
+    fn(a) a.text_at("key") == Some("promoted_mart") end
+  )
+
+  # 5. Revoking analyst token immediately causes 401
+  rev_res = app.send(
+    Api.post("/api/governance/tokens/#{analyst_tid}/revoke").with_bearer("bootstrap_admin_tok").with_json(
+      Json.Object({})
+    )
+  )
+  assert rev_res.status == 200
+  assert app.send(Api.get("/api/assets").with_bearer(analyst_tok)).status == 401
+
+  # 6. OIDC SSO flow via Routes.oidc_login + Routes.oidc_callback JIT-provisions user + session
+  env_oidc = Env.of({
+    "MO_SERVE_BIND": "0.0.0.0",
+    "ARVO_SECRET_KEY": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    "DANAFLOW_DB_PATH": ".danaflow/danaflow.modb",
+    "DANAFLOW_SESSIONS_DB_PATH": ".danaflow/danaflow_sessions.modb",
+    "DANAFLOW_OIDC_PROVIDER": "google",
+    "DANAFLOW_OIDC_CLIENT_ID": "cid_df",
+    "DANAFLOW_OIDC_CLIENT_SECRET": "csec_df",
+    "DANAFLOW_OIDC_REDIRECT_URI": "http://127.0.0.1:8095/auth/oidc/callback",
+    "DANAFLOW_OIDC_ALLOWED_DOMAINS": "acme.io",
+    "DANAFLOW_OIDC_DEFAULT_ROLE": "analyst"
+  })
+  rng_oidc = SecureRandom.seeded(555)
+  oidc_start = case Routes.oidc_login(
+    Api.get("/auth/oidc/login?return_to=/governance"),
+    rng_oidc,
+    clk,
+    Network.fake(Http.replies([])),
+    env_oidc
+  )
+    Ok(r): r
+    Error(_): stop "oidc start"
+  end
+  assert oidc_start.status == 302
+  st_cookie = (oidc_start.header("Set-Cookie") or "").split(";").first or ""
+  loc_url = oidc_start.header("Location") or ""
+  st_tok = Api.request("GET", loc_url).query.find(fn(p) p.0 == "state" end).map(fn(p) p.1 end) or
+    stop "oidc state"
+  rng_copy = SecureRandom.seeded(555)
+  _rs = rng_copy.bytes(32)
+  _rn = rng_copy.bytes(32)
+  cv = rng_copy.bytes(32).to_base64url
+  cfg_oidc = Oidc.OidcConfig(
+    provider_id: "google",
+    client_id: "cid_df",
+    client_secret: "csec_df",
+    redirect_uri: "http://127.0.0.1:8095/auth/oidc/callback",
+    scopes: Oidc.default_scopes(),
+    endpoints: Oidc.google_endpoints(),
+    allowed_domains: ["acme.io"],
+    require_verified_email?: true,
+    cookie_name: "df_oidc_state",
+    state_ttl_seconds: 600,
+    secure_cookie?: false
+  )
+  tok_req = Oidc.token_exchange_request(cfg_oidc, "sso_code", cv)
+  ui_req = Oidc.userinfo_request("https://openidconnect.googleapis.com/v1/userinfo", "sso_at")
+  net_oidc = Network.fake(
+    Http.replies([
+      (tok_req, Http.reply(200, "{\"access_token\":\"sso_at\",\"token_type\":\"Bearer\"}")),
+      (ui_req, Http.reply(200, "{\"sub\":\"g_999\",\"email\":\"sso.analyst@acme.io\",\"email_verified\":true,\"name\":\"SSO User\"}"))
+    ])
+  )
+  cb_res = case Routes.oidc_callback(
+    Api.get("/auth/oidc/callback?code=sso_code&state=#{st_tok}").with_header("Cookie", st_cookie),
+    f_m10,
+    rng_oidc,
+    clk,
+    net_oidc,
+    env_oidc
+  )
+    Ok(r): r
+    Error(_): stop "oidc cb"
+  end
+  assert cb_res.status == 303
+  assert (cb_res.header("Location") or "") == "/governance"
+  sso_user = case ControlPlane.find_user_by_email(f_m10.read_only, ".danaflow/danaflow.modb", "sso.analyst@acme.io")
+    Ok(Some(u)): u
+    Ok(None) | Error(_): stop "jit user missing"
+  end
+  assert sso_user.role == "analyst"
 end

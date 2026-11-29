@@ -20,10 +20,13 @@ default_secret_env_vars = [
   "R2_SECRET_ACCESS_KEY",
   "S3_SECRET_KEY",
   "DANAFLOW_S3_SECRET_ACCESS_KEY",
-  "GITHUB_TOKEN"
+  "GITHUB_TOKEN",
+  "DANAFLOW_OIDC_CLIENT_SECRET",
+  "DANABOOK_API_TOKEN",
+  "DANABOOK_AUTH_TOKEN"
 ]
 
-token_prefixes = ["gho_", "ghp_", "github_pat_", "sk-", "xoxb-", "xoxp-", "xoxa-"]
+token_prefixes = ["gho_", "ghp_", "github_pat_", "sk-", "xoxb-", "xoxp-", "xoxa-", "df_live_", "df_agent_"]
 
 fn is_tok_char(c: Char) : Bool
   c.ascii_letter? or c.ascii_digit? or c == '_' or c == '-' or c == '.'
@@ -202,15 +205,21 @@ test "redact_secrets scrubs URLs, Bearer headers, GitHub/API tokens, and env sec
   env = Env.of({
     "DATABASE_URL": "postgresql://wts_ro:s3cr3tPass!@pg.internal:5432/wts",
     "POPULI_API_TOKEN": "pop_9911223344",
+    "DANAFLOW_OIDC_CLIENT_SECRET": "oidcSecret999",
+    "DANABOOK_AUTH_TOKEN": "dbkAuthTok888",
     "CUSTOM_KEY": "customSecretVal"
   })
   secs = collect_env_secrets(env, ["CUSTOM_KEY"])
-  raw = "Using s3cr3tPass! token=pop_9911223344 k=customSecretVal gh=gho_xyz123987 Bearer secretHeader1"
+  raw = "Using s3cr3tPass! token=pop_9911223344 oidc=oidcSecret999 dbk=dbkAuthTok888 k=customSecretVal gh=gho_xyz123987 df=df_live_tok1234567890_abc agent=df_agent_tok9988_xyz Bearer secretHeader1"
   scrubbed = redact_secrets(raw, secs)
   assert not scrubbed.contains?("s3cr3tPass!")
   assert not scrubbed.contains?("pop_9911223344")
+  assert not scrubbed.contains?("oidcSecret999")
+  assert not scrubbed.contains?("dbkAuthTok888")
   assert not scrubbed.contains?("customSecretVal")
   assert not scrubbed.contains?("gho_xyz123987")
+  assert not scrubbed.contains?("df_live_tok1234567890_abc")
+  assert not scrubbed.contains?("df_agent_tok9988_xyz")
   assert not scrubbed.contains?("secretHeader1")
   assert scrubbed.contains?("[REDACTED:secret]")
 end

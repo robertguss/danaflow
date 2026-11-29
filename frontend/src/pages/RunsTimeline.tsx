@@ -3,6 +3,7 @@ import { useState } from "react";
 import type { RunsTimelinePageProps } from "../arvo.gen";
 import CiDiffPanel from "../components/CiDiffPanel";
 import ControlShell from "../components/ControlShell";
+import OpenInDanaBookButton from "../components/OpenInDanaBookButton";
 import GanttWaterfall from "../components/GanttWaterfall";
 import StageDiffDrawer from "../components/StageDiffDrawer";
 import { jsonHeaders } from "../lib/csrf";
@@ -63,6 +64,9 @@ export default function RunsTimeline(props: RunsTimelinePageProps) {
             <p className="text-xs text-slate-400">
               Wave execution Gantt waterfall, resumable failures, Stage preview diffs, and instant rollbacks.
             </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <OpenInDanaBookButton runId={activeRun?.id} />
           </div>
         </div>
 

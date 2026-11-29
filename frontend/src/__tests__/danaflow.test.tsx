@@ -53,6 +53,7 @@ const sharedBase: SharedProps = {
     id: "local",
     mode: "local",
     role: "admin",
+    scopes: ["*"],
   },
   version: "0.1.0",
 };
@@ -146,7 +147,7 @@ describe("DanaFlow Inertia pages", () => {
 
     fireEvent.click(screen.getByText("Connect AI"));
     expect(screen.getByText("Connect Coding Agents (MCP 2025-03-26)")).toBeTruthy();
-    expect(screen.getByText(/33 governance-safe tools/)).toBeTruthy();
+    expect(screen.getByText(/35 RBAC-governed tools/)).toBeTruthy();
     fireEvent.click(screen.getByText("Close"));
 
     fireEvent.click(screen.getByText("gpa [ferpa]"));
@@ -216,7 +217,8 @@ describe("DanaFlow Inertia pages", () => {
 
     render(<AssetDetail {...props} />);
     expect(screen.getByText("PSI 0.281")).toBeTruthy();
-    const dbLink = screen.getByText("Open in DanaBook") as HTMLAnchorElement;
+    expect(screen.getByRole("button", { name: "Open in DanaBook" })).toBeTruthy();
+    const dbLink = screen.getByText("DanaBook Link ↗") as HTMLAnchorElement;
     expect(dbLink.getAttribute("href")).toContain(
       "http://127.0.0.1:8080/explorer?asset=stg_enrollments",
     );
@@ -346,27 +348,110 @@ describe("DanaFlow Inertia pages", () => {
 
     const govProps: GovernanceAuditPageProps = {
       ...sharedBase,
+      api_tokens: [
+        {
+          created_at: "2026-11-29T00:00:00Z",
+          expires_at: null,
+          id: "tok_seed1",
+          last_used_at: null,
+          name: "ci-runner",
+          prefix: "df_live",
+          revoked_at: null,
+          role: "analyst",
+          scopes: ["assets:read", "metrics:query"],
+          user_id: "usr_admin",
+        },
+      ],
       audit_feed: [],
+      bridge_proposals: [
+        {
+          asset_key: "cohort_summary",
+          cell_id: "c_mart",
+          description: "Cohort rollup from DanaBook",
+          id: "prop_000001_ab",
+          kind: "sql",
+          notebook_id: "nb_demo",
+          notebook_title: "Academy Exploration",
+          proposed_at: "2026-11-29T00:00:00Z",
+          proposed_by: "analyst@acme.io",
+          review_note: null,
+          reviewed_at: null,
+          reviewed_by: null,
+          schedule: "0 6 * * *",
+          source_code: "SELECT term, COUNT(*) AS n FROM prod.stg_enrollments GROUP BY term;",
+          source_danabook_url: "/notebooks/nb_demo",
+          status: "pending",
+          suggested_path: "assets/promoted/cohort_summary.sql",
+          tags: ["aggregate"],
+          title: "Cohort Summary",
+          written_files_json: "[]",
+        },
+      ],
       doctor_json: { ok: true },
       ledger_entries: 4,
       ledger_tip_hash: "deadbeef",
       ledger_verified: true,
       policy_text: "version 1\nmin_group_size 10",
+      role_policies: [
+        {
+          role: "viewer",
+          min_group_size: 10,
+          allow_tags: ["public"],
+          allow_console_tags: ["public"],
+          allow_export_paths: [],
+          forbid_repl_sensitive: true,
+          forbid_manual_declassify: true,
+          scopes: ["assets:read"],
+          dana_policy: "version 1\nmin_group_size 10\n",
+        },
+        {
+          role: "analyst",
+          min_group_size: 10,
+          allow_tags: ["public", "aggregate"],
+          allow_console_tags: ["public", "aggregate"],
+          allow_export_paths: ["exports/**"],
+          forbid_repl_sensitive: true,
+          forbid_manual_declassify: true,
+          scopes: ["assets:read", "metrics:query"],
+          dana_policy: "version 1\nmin_group_size 10\nallow console tags [public, aggregate]\n",
+        },
+      ],
       search_hits: [],
       search_query: "",
+      users: [
+        {
+          active: true,
+          auth_provider: "local",
+          created_at: "2026-11-29T00:00:00Z",
+          display_name: "Admin User",
+          email: "admin@danaflow.local",
+          id: "usr_admin",
+          last_login_at: null,
+          role: "admin",
+        },
+      ],
       virtual_envs: [],
     };
     render(<GovernanceAudit {...govProps} />);
     expect(screen.getByText("VERIFIED")).toBeTruthy();
+    expect(screen.getByText("Admin User")).toBeTruthy();
+    expect(screen.getByText("ci-runner")).toBeTruthy();
+    expect(screen.getByText("cohort_summary")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Accept Promotion" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "analyst" }));
+    expect(screen.getByText(/allow console tags \[public, aggregate\]/)).toBeTruthy();
     cleanup();
 
     const loginProps: LoginPageProps = {
       ...sharedBase,
       auth_required: true,
       default_email: "admin@danaflow.local",
+      oidc_enabled: true,
+      oidc_provider: "Google",
     };
     render(<Login {...loginProps} />);
     expect(screen.getByText("Sign in")).toBeTruthy();
+    expect(screen.getByText("Sign in with Google")).toBeTruthy();
   });
 
   it("renders MetricsStudio, executes governed query with suppression banner & SVG chart, toggles SQL, and saves dashboard card", async () => {

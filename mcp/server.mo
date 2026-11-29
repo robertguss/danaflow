@@ -10,7 +10,9 @@ use Api
 use Arvo.Live
 use Arvo.Mcp
 use Auth.Guard
+use Auth.Rbac
 use Command
+use Engine.Bridge
 use Engine.CiDiff
 use Engine.Contracts
 use Engine.Copilot
@@ -425,6 +427,30 @@ fn tool_defs() : List(Mcp.ToolDef)
         ["path"]
       ),
       read_only?: true
+    ),
+    Mcp.ToolDef(
+      name: "danaflow_open_in_danabook",
+      description: "Create a pre-seeded DanaBook exploration notebook carrying the caller's Arvo.Dana.Policy role ceiling for an asset, metric, or run.",
+      input_schema: Mcp.object_schema(
+        {
+          "asset_key": str_prop("Optional asset key to explore in DanaBook"),
+          "metric_key": str_prop("Optional metric key to explore in DanaBook"),
+          "run_id": str_prop("Optional run ID to triage in DanaBook")
+        },
+        []
+      ),
+      read_only?: false
+    ),
+    Mcp.ToolDef(
+      name: "danaflow_list_bridge_proposals",
+      description: "List staged DanaBook -> DanaFlow notebook promotion proposals awaiting operator review or already accepted/rejected.",
+      input_schema: Mcp.object_schema(
+        {
+          "status": str_prop("Optional filter: pending | accepted | rejected")
+        },
+        []
+      ),
+      read_only?: true
     )
   ]
 end
@@ -645,6 +671,107 @@ fn handle_read_resource(
   end
 end
 
+fn mcp_resource_permission(uri: Text) : (Text, Text)
+  if uri == "danaflow://metrics"
+    ("viewer", "metrics:read")
+  else if uri == "danaflow://contracts"
+    ("viewer", "contracts:read")
+  else if uri == "danaflow://policy"
+    ("viewer", "governance:read")
+  else
+    ("viewer", "assets:read")
+  end
+end
+
+fn mcp_tool_permission(name: Text) : (Text, Text)
+  if ["danaflow_list_runs", "danaflow_get_run_dossier"].contains?(name)
+    ("viewer", "runs:read")
+  else if name == "danaflow_verify_ledger"
+    ("viewer", "governance:read")
+  else if ["danaflow_list_metrics", "danaflow_list_dashboards"].contains?(name)
+    ("viewer", "metrics:read")
+  else if ["danaflow_list_contracts", "danaflow_blast_radius"].contains?(name)
+    ("viewer", "contracts:read")
+  else if [
+    "danaflow_list_assets",
+    "danaflow_get_asset",
+    "danaflow_column_lineage",
+    "danaflow_search",
+    "danaflow_doctor",
+    "danaflow_list_virtual_envs",
+    "danaflow_plan",
+    "danaflow_list_sources",
+    "danaflow_source_quarantine",
+    "danaflow_inspect_parquet",
+    "danaflow_list_bridge_proposals"
+  ].contains?(name)
+    ("viewer", "assets:read")
+  else if name == "danaflow_open_in_danabook"
+    ("analyst", "assets:read")
+  else if name == "danaflow_query_metric"
+    ("analyst", "metrics:query")
+  else if ["danaflow_ask_metrics", "danaflow_triage_incident", "danaflow_recommend_remediation"].contains?(
+    name
+  )
+    ("analyst", "copilot:use")
+  else if name == "danaflow_ci_diff"
+    ("analyst", "contracts:read")
+  else if [
+    "danaflow_stage_materialize",
+    "danaflow_stage_diff",
+    "danaflow_propose_promotion",
+    "danaflow_promote_env",
+    "danaflow_rollback_env"
+  ].contains?(name)
+    ("operator", "worlds:write")
+  else if ["danaflow_materialize", "danaflow_backfill"].contains?(name)
+    ("operator", "runs:write")
+  else if name == "danaflow_toggle_schedule"
+    ("operator", "schedules:write")
+  else if name == "danaflow_sync_source"
+    ("operator", "sources:write")
+  else if name == "danaflow_verify_contracts"
+    ("operator", "contracts:write")
+  else if name == "danaflow_export_parquet"
+    ("operator", "exports:write")
+  else
+    ("operator", "assets:write")
+  end
+end
+
+fn check_mcp_permission(
+  rpc_id: Mcp.RpcId,
+  principal: Guard.OperatorPrincipal,
+  min_role: Text,
+  req_scope: Text
+) : Option(Api.Response)
+  if not Rbac.role_at_least?(principal.role, min_role)
+    return Some(
+      Mcp.json_rpc_error(
+        rpc_id,
+        Mcp.RpcError(
+          code: -32003,
+          message: "Forbidden: requires role '#{min_role}' or higher (principal '#{principal.email}' is '#{principal.role}')",
+          data: None
+        )
+      )
+    )
+  end
+  if not Rbac.principal_has_scope?(principal.scopes, req_scope)
+    return Some(
+      Mcp.json_rpc_error(
+        rpc_id,
+        Mcp.RpcError(
+          code: -32003,
+          message: "Forbidden: token lacks required scope '#{req_scope}'",
+          data: None
+        )
+      )
+    )
+  end
+  None
+end
+
 ## Handles `POST /mcp` JSON-RPC 2.0 requests (auth-gated when `DANAFLOW_AUTH=required` or non-loopback).
 fn handle_mcp(
   req: Api.Request,
@@ -656,19 +783,30 @@ fn handle_mcp(
   env: Env
 ) : Api.Response
   rf = files.read_only
-  case Guard.authorize_request(req, rf, clock, env)
+  principal = case Guard.authorize_request(req, rf, clock, env)
+    Error(Guard.AuthForbidden(reason: r)):
+      return Api.json_response(403, Json.Object({"error": Json.String(r)}))
     Error(_):
       return Api.json_response(401, Json.Object({"error": Json.String("unauthorized MCP caller")}))
-    Ok(_principal): Unit
+    Ok(p): p
   end
   dbp = db_path(env)
 
   case Mcp.dispatch(req, server_info(), tool_defs(), resource_defs())
     Mcp.Respond(resp): resp
-    Mcp.ReadResource(id: rpc_id, uri: uri): handle_read_resource(rf, cmd, net, env, rpc_id, uri)
+    Mcp.ReadResource(id: rpc_id, uri: uri):
+      (min_r, req_sc) = mcp_resource_permission(uri)
+      if check_mcp_permission(rpc_id, principal, min_r, req_sc) is Some(denied)
+        return denied
+      end
+      handle_read_resource(rf, cmd, net, env, rpc_id, uri)
     Mcp.CallTool(id: rpc_id, name: name, arguments: args):
+      (min_r, req_sc) = mcp_tool_permission(name)
+      if check_mcp_permission(rpc_id, principal, min_r, req_sc) is Some(denied)
+        return denied
+      end
       if name == "danaflow_list_assets"
-        _sync = Runner.load_and_sync(files, cmd, net, clock, env, false, "mcp")
+        _sync = Runner.load_and_sync(files, cmd, net, clock, env, false, principal.email)
         case ControlPlane.list_assets(rf, dbp)
           Error(se): Mcp.tool_error(rpc_id, store_err_text(se))
           Ok(all):
@@ -1073,6 +1211,11 @@ fn handle_mcp(
             Json.Null | Json.Boolean(_) | Json.Number(_) | Json.String(_) | Json.Array(_): Unit
           end
         end
+        role_floor = if principal.role == "admin"
+          0
+        else
+          Rbac.ceiling_min_group_size(Rbac.ceiling_for_role(principal.role, m))
+        end
         mreq = Metrics.MetricQueryRequest(
           metric_key: mk,
           dimensions: dims,
@@ -1080,7 +1223,7 @@ fn handle_mcp(
           limit: args.int_at("limit") or 100,
           virtual_env: args.text_at("virtual_env")
         )
-        case Metrics.execute_metric_query(rf, cmd, net, env, m, mreq)
+        case Metrics.execute_metric_query_with_floor(rf, cmd, net, env, m, mreq, role_floor)
           Error(e): Mcp.tool_error(rpc_id, e)
           Ok(qres):
             Mcp.tool_ok(
@@ -1417,6 +1560,43 @@ fn handle_mcp(
               rpc_id,
               "Parquet #{pq_path}: #{rc} row(s), #{ncols} column(s).",
               Some(rep)
+            )
+        end
+      else if name == "danaflow_open_in_danabook"
+        case Config.load_manifest(rf, Runner.manifest_path(env), env)
+          Error(ce): Mcp.tool_error(rpc_id, Config.config_err_text(ce))
+          Ok(m):
+            case Bridge.open_in_danabook(
+              rf,
+              net,
+              env,
+              m,
+              principal,
+              args.text_at("asset_key"),
+              args.text_at("metric_key"),
+              args.text_at("run_id"),
+              env.get("DANAFLOW_PUBLIC_URL")
+            )
+              Error(e): Mcp.tool_error(rpc_id, e)
+              Ok(rep):
+                nb_url = rep.text_at("notebook_url") or "offline handoff ready"
+                Mcp.tool_ok(rpc_id, "DanaBook session: #{nb_url}.", Some(rep))
+            end
+        end
+      else if name == "danaflow_list_bridge_proposals"
+        case ControlPlane.list_bridge_proposals(rf, dbp)
+          Error(se): Mcp.tool_error(rpc_id, store_err_text(se))
+          Ok(props):
+            st_f = (args.text_at("status") or "").trim.ascii_lowercase
+            filtered = if st_f.empty?
+              props
+            else
+              props.filter(fn(pr) pr.status == st_f end)
+            end
+            Mcp.tool_ok(
+              rpc_id,
+              "#{filtered.size} DanaBook promotion proposal(s).",
+              Some(Json.Object({"proposals": filtered.to_json}))
             )
         end
       else

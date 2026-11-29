@@ -40,6 +40,8 @@ const MCP_TOOLS = [
   "danaflow_recommend_remediation",
   "danaflow_export_parquet",
   "danaflow_inspect_parquet",
+  "danaflow_open_in_danabook",
+  "danaflow_list_bridge_proposals",
 ];
 
 const MCP_RESOURCES = [
@@ -113,7 +115,7 @@ export default function McpModal({ open, onClose, mcpUrl }: McpModalProps) {
               Connect Coding Agents (MCP 2025-03-26)
             </h2>
             <p className="mt-0.5 text-xs text-slate-400">
-              {MCP_TOOLS.length} governance-safe tools and {MCP_RESOURCES.length} live resources over Streamable HTTP or stdio bridge.
+              {MCP_TOOLS.length} RBAC-governed tools and {MCP_RESOURCES.length} live resources over Streamable HTTP or stdio bridge. Authenticate remote or agent callers with a scoped <code className="font-mono text-sky-300">df_live_*</code> / <code className="font-mono text-sky-300">df_agent_*</code> Bearer token minted on Governance.
             </p>
           </div>
           <button

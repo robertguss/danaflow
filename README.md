@@ -200,7 +200,7 @@ Migrate existing dbt Core and Runkeel projects into full DanaFlow manifests (com
 - **Rich `dbt` Migration (`danaflow import dbt`):** Supports `--dialect <sqlite|postgres|duckdb>`, `--db-name`, `--db-uri`, `--name`, `--output`, `--write`, and `--report`. Maps dbt models, snapshots, and seeds into `[asset.*]`, dbt sources into `[source.*]`, schema tests (`not_null`, `unique`, `accepted_values`) into blocking `[contract.*]` specs, Semantic Layer metrics into `[metric.*]` allowlists, and surfaces Jinja (`{{ ref(...) }}` / `{{ source(...) }}`) warnings clearly.
 - **Rich `runkeel` Migration (`danaflow import runkeel`):** Translates Runkeel tasks, DAG dependencies, `[env]`/`[vars]`, cron triggers into `[schedule.*]`, and `sqlkeel`/`auditkeel`/`driftkeel`/`evalkeel`/`scorekeel` commands into native Keel assets.
 - **Hardened Render Blueprint & Container (`render.yaml`, `Dockerfile`, `danaflow init --render`):** Provisions managed PostgreSQL (`danaflow-warehouse`), persistent `/var/data` disk for MoDB (`danaflow.modb`), non-root container execution (`USER danaflow`) with pre-baked `uv` + DuckDB venv, `ARVO_SECRET_KEY` (`>= 32`-byte SHA-256 key derivation), auto-generated `DANAFLOW_API_TOKEN`, S3/R2 lakehouse and Copilot LLM env vars, and fail-closed `DANAFLOW_AUTH=required` startup checks (`auth-check`).
-- **8-Check Production Smoke Suite (`danaflow smoke`):** Exercises fail-closed missing/short secret rejection, Render key acceptance, `/health`, unauthenticated `401`/`303` blocking, Bearer API + `33`-tool/`7`-resource MCP + ledger verification, `POST /login` + `X-XSRF-TOKEN` CSRF enforcement (`403` vs `200`), and MoDB/session persistence across server restarts inside an isolated temp project copy.
+- **8-Check (now 9-Check) Production Smoke Suite (`danaflow smoke`):** Exercises fail-closed missing/short secret rejection, Render key acceptance, `/health`, unauthenticated `401`/`303` blocking, Bearer API + `35`-tool/`7`-resource MCP + ledger verification, `POST /login` + `X-XSRF-TOKEN` CSRF enforcement (`403` vs `200`), scoped revocable `analyst` API token RBAC + revocation (`200` / `403` / `401`), and MoDB/session persistence across server restarts inside an isolated temp project copy.
 
 ## Portable Dev Setup, Turnkey Container & GitHub Actions (`CI`, `GHCR`, `ci-diff`)
 
@@ -210,7 +210,7 @@ Run DanaFlow cleanly on any fresh checkout or CI runner using pinned Mo package 
 # 1. Fetch pinned public Mo dependencies (arvo, modb, danabook) into .deps/
 ./scripts/bootstrap-deps.sh --verify
 
-# 2. Install SHA-256 verified mo (v0.4.1), dana (v0.7.3), duckdb, and Keel wheels
+# 2. Install SHA-256 verified mo (v0.6.1), dana (v0.7.3), duckdb, and Keel wheels
 sudo ./scripts/install-toolchain.sh --bin-dir /usr/local/bin --venv-dir /opt/danaflow-venv --verify
 
 # 3. Build & verify the turnkey Ubuntu 24.04 Docker container + persistent /var/data restart
@@ -218,8 +218,8 @@ sudo ./scripts/install-toolchain.sh --bin-dir /usr/local/bin --venv-dir /opt/dan
 ```
 
 - **Portable Mo Package Graph ([mo.toml](mo.toml), [scripts/bootstrap-deps.sh](scripts/bootstrap-deps.sh)):** Uses relative `.deps/*` paths instead of machine-specific directories and pins exact public commits for `arvo`, `modb`, and `danabook`.
-- **Turnkey Ubuntu 24.04 Container ([Dockerfile](Dockerfile), [bin/danaflow-entrypoint.sh](bin/danaflow-entrypoint.sh)):** Multi-stage build compiling the Vite/React frontend alongside SHA-256 verified `mo` (`v0.4.1`), `dana` (`v0.7.3`), `duckdb`, and all 6 Keel wheels (`sqlkeel`, `auditkeel`, `driftkeel`, `evalkeel`, `scorekeel`, `fetchkeel`). Runs non-root as `USER danaflow`, auto-bootstraps an empty `/var/data/project` disk from `examples/academy-lake` on first boot, and keeps `.danaflow/danaflow.modb` + `.danaflow/danaflow_sessions.modb` durable across restarts (`ghcr.io/robertguss/danaflow:latest`).
-- **CI/CD Pipelines ([.github/workflows/ci.yml](.github/workflows/ci.yml), [.github/workflows/release-container.yml](.github/workflows/release-container.yml)):** Runs backend Mo tests, HTTP/CSRF smoke checks, DuckDB/Parquet E2E, Vitest + Vite builds, and Docker volume-persistence smoke checks on every push/PR, and publishes multi-tagged images (`latest`, `sha-*`, `v*`) to `ghcr.io`.
+- **Turnkey Ubuntu 24.04 Container ([Dockerfile](Dockerfile), [bin/danaflow-entrypoint.sh](bin/danaflow-entrypoint.sh)):** Multi-stage build compiling the Vite/React frontend alongside SHA-256 verified `mo` (`v0.6.1`), `dana` (`v0.7.3`), `duckdb`, and all 6 Keel wheels (`sqlkeel`, `auditkeel`, `driftkeel`, `evalkeel`, `scorekeel`, `fetchkeel`). Runs non-root as `USER danaflow`, auto-bootstraps an empty `/var/data/project` disk from `examples/academy-lake` on first boot, and keeps `.danaflow/danaflow.modb` + `.danaflow/danaflow_sessions.modb` durable across restarts (`ghcr.io/robertguss/danaflow:latest`).
+- **CI/CD Pipelines ([.github/workflows/ci.yml](.github/workflows/ci.yml), [.github/workflows/release-container.yml](.github/workflows/release-container.yml)):** Runs backend Mo tests, HTTP/CSRF/RBAC smoke checks, DuckDB/Parquet E2E, Vitest + Vite builds, and Docker volume-persistence smoke checks on every push/PR, and publishes multi-tagged images (`latest`, `sha-*`, `v*`) to `ghcr.io`.
 - **Reusable PR Data Impact Action ([.github/actions/ci-diff/action.yml](.github/actions/ci-diff/action.yml)):** Drop-in composite GitHub Action for downstream repositories:
 
 ```yaml
@@ -232,3 +232,16 @@ sudo ./scripts/install-toolchain.sh --bin-dir /usr/local/bin --venv-dir /opt/dan
     fail-on-breaking: true
     post-pr: true
 ```
+
+## Enterprise RBAC, Scoped API Tokens, Role Policies & OIDC/SSO (M10)
+
+- **Four-Role Hierarchy (`viewer < analyst < operator < admin`):** Enforced across HTTP routes, Inertia UI (`GovernanceAudit`, `ControlShell`, `Login`), CLI (`./bin/danaflow user`, `./bin/danaflow token`), and MCP (`35` tools, `7` resources returning `-32003` Forbidden when caller privileges are insufficient).
+- **Revocable Scoped API Tokens (`df_live_*` / `df_agent_*`):** Powered by `Arvo.ApiTokens` with SHA-256 hashed secrets persisted in MoDB (`df_api_tokens`). Mint and revoke via Governance Audit UI, `POST /api/governance/tokens` + `POST /api/governance/tokens/:id/revoke`, or `./bin/danaflow token create|list|revoke`. `DANAFLOW_API_TOKEN` continues to authenticate as bootstrap `admin` (`scopes: ["*"]`).
+- **Per-Role `dana.policy` Ceilings & Metric Floors:** Built via `Arvo.Dana.Policy` with optional `[rbac.role.<name>]` overrides in `danaflow.toml`; gates `preview_rows` on asset previews and enforces non-admin `min_group_size` floors on metric queries (`GET /api/governance/roles/:role/policy`).
+- **OIDC / SSO Login:** Powered by `Arvo.Oidc` + `Arvo.Keyring` (`google`, `github`, `microsoft`, `okta`, or `custom` discovery URL) via `GET /auth/oidc/login` and `GET /auth/oidc/callback` with JIT user provisioning in MoDB (`df_user_meta`).
+
+## Two-Way DanaFlow ↔ DanaBook Bridge
+
+- **Open in DanaBook (`OpenInDanaBookButton`):** Launch interactive Dana exploration sessions directly from `AssetGraph`, `AssetDetail`, `RunsTimeline`, `MetricsStudio`, or `CopilotStudio` (`POST /api/bridge/open-in-danabook`, MCP `danaflow_open_in_danabook`), carrying role-derived `dana.policy` ceilings to DanaBook.
+- **Staged Promotion Queue (`df_bridge_proposals`):** Promoting a cell from DanaBook files a reviewable proposal (`POST /api/bridge/proposals`, MCP `danaflow_list_bridge_proposals`) surfaced in Governance Audit (**Pending Notebook Promotions**). Accepting writes `assets/promoted/<key>.*` + modular `danaflow.promoted.toml` (`POST /api/bridge/proposals/:id/accept|reject`).
+- **Paired Workbench Compose & Smoke Verification:** Run `docker compose -f docker-compose.workbench.yml up --build` or `MO=/tmp/mo-v061-bin/mo ./scripts/bridge-smoke.sh` (or `./scripts/bridge-smoke.sh` when `mo` is on `PATH`).

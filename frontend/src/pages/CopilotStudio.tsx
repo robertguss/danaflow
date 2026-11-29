@@ -5,6 +5,7 @@ import type {
   CopilotStudioPageProps,
 } from "../arvo.gen";
 import ControlShell from "../components/ControlShell";
+import OpenInDanaBookButton from "../components/OpenInDanaBookButton";
 import { jsonHeaders } from "../lib/csrf";
 
 interface RecommendedAction {
@@ -258,6 +259,7 @@ export default function CopilotStudio(props: CopilotStudioPageProps) {
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2 font-mono text-[11px]">
+            <OpenInDanaBookButton />
             <span className="rounded-md border border-emerald-700/70 bg-emerald-950/60 px-2.5 py-1 text-emerald-300">
               Zero Raw PII · Governed [metric.*] Only
             </span>

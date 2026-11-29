@@ -63,8 +63,27 @@ get_contract_status,
 upsert_contract_status,
 list_copilot_messages,
 record_copilot_message,
-clear_copilot_messages
+clear_copilot_messages,
+list_users,
+get_user_meta,
+check_user_active,
+create_user,
+upsert_oidc_user,
+update_user_role,
+set_user_active,
+touch_user_login,
+token_role,
+to_token_view,
+list_api_tokens,
+find_api_token_by_id,
+store_api_token,
+revoke_api_token,
+list_bridge_proposals,
+get_bridge_proposal,
+create_bridge_proposal,
+update_bridge_proposal_status
 
+use Arvo.ApiTokens
 use Arvo.Modb.Search
 use Engine.Cron
 use Engine.Dag{ExecutionPlan, staleness_text}
@@ -81,8 +100,10 @@ use Modb.World
 use Store.Schema{
   AdminUserRecord,
   AlertReceipt,
+  ApiTokenView,
   AssetRecord,
   AuditItem,
+  BridgeProposalRecord,
   CheckRecord,
   ContractStatusRecord,
   CopilotMessageRecord,
@@ -96,13 +117,17 @@ use Store.Schema{
   StageWorldMeta,
   StepRunRecord,
   StoreError,
+  UserMetaRecord,
+  UserView,
   VirtualEnvSnapshot,
   WorldProposeArgs,
   WorldPromoteArgs,
   WorldStageDiffArgs,
   alerts_table,
+  api_tokens_table,
   asset_fts_doc,
   assets_table,
+  bridge_proposals_table,
   check_results_table,
   contracts_table,
   copilot_table,
@@ -123,6 +148,7 @@ use Store.Schema{
   step_fts_doc,
   step_key,
   step_runs_table,
+  user_meta_table,
   users_table,
   venv_key,
   virtual_envs_table,
@@ -188,6 +214,9 @@ struct GovernanceSnapshot
   assets: List(AssetRecord)
   virtual_envs: List(VirtualEnvSnapshot)
   audit_feed: List(AuditItem)
+  users: List(UserView)
+  api_tokens: List(ApiTokenView)
+  bridge_proposals: List(BridgeProposalRecord)
 end
 
 fn cap_explain_text(raw: Text) : Text
@@ -921,7 +950,10 @@ fn read_governance_snapshot(
         ledger_entries: 0,
         assets: [],
         virtual_envs: [],
-        audit_feed: []
+        audit_feed: [],
+        users: [],
+        api_tokens: [],
+        bridge_proposals: []
       )
     )
   end
@@ -954,6 +986,18 @@ fn read_governance_snapshot(
           )
         end
       )
+      u_pairs = try Table.all(st, users_table()).map_error(map_table)
+      um_pairs = try Table.all(st, user_meta_table()).map_error(map_table)
+      meta_map = build_user_meta_map(um_pairs)
+      users = u_pairs.map(fn(p) to_user_view(p.1, meta_map.get(p.1.id)) end).sort_by(
+        fn(u) (u.created_at, u.id) end
+      )
+      tok_pairs = try Table.all(st, api_tokens_table()).map_error(map_table)
+      api_tokens = tok_pairs.map(fn(p) to_token_view(p.1) end).sort_by_desc(
+        fn(t) (t.created_at, t.id) end
+      )
+      prop_pairs = try Table.all(st, bridge_proposals_table()).map_error(map_table)
+      bridge_proposals = prop_pairs.map(fn(p) p.1 end).sort_by_desc(fn(pr) (pr.proposed_at, pr.id) end)
       Ok(
         GovernanceSnapshot(
           ledger_verified: led_ok,
@@ -961,7 +1005,10 @@ fn read_governance_snapshot(
           ledger_entries: cnt,
           assets: assets,
           virtual_envs: virtual_envs,
-          audit_feed: audit_feed
+          audit_feed: audit_feed,
+          users: users,
+          api_tokens: api_tokens,
+          bridge_proposals: bridge_proposals
         )
       )
     end
@@ -3342,6 +3389,808 @@ fn clear_copilot_messages(files: Files, path: Text, clock: Clock, principal: Tex
   )
 end
 
+fn build_user_meta_map(pairs: List((Text, UserMetaRecord))) : Map(Text, UserMetaRecord)
+  var m = {}
+  for (uid, rec) in pairs
+    m = m.set(uid, rec)
+  end
+  m
+end
+
+fn to_user_view(u: AdminUserRecord, meta_opt: Option(UserMetaRecord)) : UserView
+  case meta_opt
+    Some(mt):
+      UserView(
+        id: u.id,
+        email: u.email,
+        display_name: u.display_name,
+        role: u.role,
+        active: mt.active,
+        auth_provider: mt.auth_provider,
+        created_at: u.created_at,
+        last_login_at: mt.last_login_at
+      )
+    None:
+      UserView(
+        id: u.id,
+        email: u.email,
+        display_name: u.display_name,
+        role: u.role,
+        active: true,
+        auth_provider: "local",
+        created_at: u.created_at,
+        last_login_at: None
+      )
+  end
+end
+
+## Resolves an API token's effective role ceiling from `taint_policy_id` (`"role:<r>"`) or scopes.
+fn token_role(tok: ApiTokens.ApiTokenRecord) : Text
+  case tok.taint_policy_id
+    Some(tp) if tp.starts_with?("role:"):
+      r = (tp.drop_prefix("role:") or "viewer").trim.ascii_lowercase
+      if ["viewer", "analyst", "operator", "admin"].contains?(r): r else: "viewer"
+    Some(_) | None:
+      if tok.scopes.contains?("*"): "admin" else: "viewer"
+  end
+end
+
+## Redacts `secret_hash` when exposing stored API token metadata to UI/API/MCP callers.
+fn to_token_view(tok: ApiTokens.ApiTokenRecord) : ApiTokenView
+  ApiTokenView(
+    id: tok.id,
+    user_id: tok.user_id,
+    name: tok.name,
+    prefix: tok.prefix,
+    role: token_role(tok),
+    scopes: tok.scopes,
+    created_at: tok.created_at.to_text,
+    expires_at: tok.expires_at.map(fn(t) t.to_text end),
+    last_used_at: tok.last_used_at.map(fn(t) t.to_text end),
+    revoked_at: tok.revoked_at.map(fn(t) t.to_text end)
+  )
+end
+
+## Lists all users with metadata (`ReadFiles`-only, password hashes excluded).
+fn list_users(rf: ReadFiles, path: Text) : Result(List(UserView), StoreError)
+  return Ok([]) if not rf.exists?(path)
+  Ledger.read_locked(
+    rf,
+    path,
+    ledger_schema(),
+    map_ledger,
+    fn(db)
+      st = Ledger.store(db)
+      u_pairs = try Table.all(st, users_table()).map_error(map_table)
+      um_pairs = try Table.all(st, user_meta_table()).map_error(map_table)
+      meta_map = build_user_meta_map(um_pairs)
+      Ok(
+        u_pairs.map(fn(p) to_user_view(p.1, meta_map.get(p.1.id)) end).sort_by(
+          fn(u) (u.created_at, u.id) end
+        )
+      )
+    end
+  )
+end
+
+## Fetches a single `UserMetaRecord` (`ReadFiles`-only).
+fn get_user_meta(rf: ReadFiles, path: Text, user_id: Text) : Result(Option(UserMetaRecord), StoreError)
+  return Ok(None) if not rf.exists?(path)
+  Ledger.read_locked(
+    rf,
+    path,
+    ledger_schema(),
+    map_ledger,
+    fn(db) Table.get(Ledger.store(db), user_meta_table(), user_id).map_error(map_table) end
+  )
+end
+
+## Returns whether `user_id` is active (defaults `true` for legacy `df_users` rows without meta).
+fn check_user_active(rf: ReadFiles, path: Text, user_id: Text) : Result(Bool, StoreError)
+  case try get_user_meta(rf, path, user_id)
+    Some(mt): Ok(mt.active)
+    None: Ok(true)
+  end
+end
+
+## Creates a user record + metadata row in an audited MoDB transaction (rejects duplicate email).
+fn create_user(
+  files: Files,
+  path: Text,
+  clock: Clock,
+  rng: SecureRandom,
+  email: Text,
+  display_name: Text,
+  role: Text,
+  password_hash: Text,
+  auth_provider: Text,
+  oidc_subject: Option(Text),
+  principal: Text
+) : Result(UserView, StoreError)
+  clean_email = email.trim.ascii_lowercase
+  clean_name = if display_name.trim.empty?: clean_email else: display_name.trim
+  clean_role = role.trim.ascii_lowercase
+  clean_prov = if auth_provider.trim.empty?: "local" else: auth_provider.trim.ascii_lowercase
+  return Error(Schema.StoreBadInput(reason: "email cannot be empty")) if clean_email.empty?
+  if not ["viewer", "analyst", "operator", "admin"].contains?(clean_role)
+    return Error(Schema.StoreBadInput(reason: "invalid role '#{role}'"))
+  end
+  now = clock.now
+  suffix = rng.bytes(3).to_hex
+  Ledger.locked(
+    files,
+    path,
+    ledger_schema(),
+    now,
+    map_ledger,
+    fn(db)
+      st = Ledger.store(db)
+      existing_pairs = try Table.all(st, users_table()).map_error(map_table)
+      if existing_pairs.any?(fn(p) p.1.email.ascii_lowercase == clean_email end)
+        return Error(Schema.StoreBadInput(reason: "user '#{clean_email}' already exists"))
+      end
+      seq = (try Table.get(st, counters_table(), "next_user_seq").map_error(map_table)) or 1
+      uid = "usr_#{pad_seq6(seq)}_#{suffix}"
+      urec = AdminUserRecord(
+        id: uid,
+        email: clean_email,
+        display_name: clean_name,
+        role: clean_role,
+        password_hash: password_hash,
+        created_at: now.to_text
+      )
+      mrec = UserMetaRecord(
+        user_id: uid,
+        active: true,
+        auth_provider: clean_prov,
+        oidc_subject: oidc_subject,
+        last_login_at: None
+      )
+      meta = Ledger.WriteMeta(
+        principal: principal,
+        action: "user.create",
+        reason: "create #{clean_role} user #{clean_email}",
+        at: now
+      )
+      (_db2, view) = try Ledger.transact(
+        db,
+        meta,
+        "create user #{clean_email} (#{clean_role})",
+        Json.Object({"id": Json.String(uid), "email": Json.String(clean_email), "role": Json.String(clean_role)}),
+        map_ledger,
+        fn(tx)
+          t1 = try Table.put(tx, users_table(), uid, urec).map_error(map_table)
+          t2 = try Table.put(t1, user_meta_table(), uid, mrec).map_error(map_table)
+          t3 = try Table.put(t2, counters_table(), "next_user_seq", seq + 1).map_error(map_table)
+          Ok((t3, to_user_view(urec, Some(mrec))))
+        end
+      )
+      Ok(view)
+    end
+  )
+end
+
+## JIT-provisions or updates login metadata for an OIDC/SSO authenticated user (preserves disabled/role).
+fn upsert_oidc_user(
+  files: Files,
+  path: Text,
+  clock: Clock,
+  rng: SecureRandom,
+  email: Text,
+  display_name: Text,
+  default_role: Text,
+  provider: Text,
+  subject: Text
+) : Result(UserView, StoreError)
+  clean_email = email.trim.ascii_lowercase
+  clean_name = if display_name.trim.empty?: clean_email else: display_name.trim
+  clean_role = if ["viewer", "analyst", "operator", "admin"].contains?(default_role.trim.ascii_lowercase)
+    default_role.trim.ascii_lowercase
+  else
+    "viewer"
+  end
+  clean_prov = if provider.trim.empty?: "oidc" else: provider.trim.ascii_lowercase
+  now = clock.now
+  suffix = rng.bytes(3).to_hex
+  Ledger.locked(
+    files,
+    path,
+    ledger_schema(),
+    now,
+    map_ledger,
+    fn(db)
+      st = Ledger.store(db)
+      u_pairs = try Table.all(st, users_table()).map_error(map_table)
+      existing_opt = u_pairs.map(fn(p) p.1 end).find(fn(u) u.email.ascii_lowercase == clean_email end)
+      case existing_opt
+        Some(ex):
+          old_meta_opt = try Table.get(st, user_meta_table(), ex.id).map_error(map_table)
+          active_flag = case old_meta_opt
+            Some(om): om.active
+            None: true
+          end
+          next_name = if ex.display_name.trim.empty?: clean_name else: ex.display_name
+          next_u = AdminUserRecord(
+            id: ex.id,
+            email: ex.email,
+            display_name: next_name,
+            role: ex.role,
+            password_hash: ex.password_hash,
+            created_at: ex.created_at
+          )
+          next_meta = UserMetaRecord(
+            user_id: ex.id,
+            active: active_flag,
+            auth_provider: clean_prov,
+            oidc_subject: Some(subject),
+            last_login_at: Some(now.to_text)
+          )
+          meta = Ledger.WriteMeta(
+            principal: clean_email,
+            action: "user.oidc_login",
+            reason: "OIDC login via #{clean_prov}",
+            at: now
+          )
+          (_db2, view) = try Ledger.transact(
+            db,
+            meta,
+            "OIDC login #{clean_email} (#{clean_prov})",
+            Json.Object({"id": Json.String(ex.id), "provider": Json.String(clean_prov)}),
+            map_ledger,
+            fn(tx)
+              t1 = try Table.put(tx, users_table(), ex.id, next_u).map_error(map_table)
+              t2 = try Table.put(t1, user_meta_table(), ex.id, next_meta).map_error(map_table)
+              Ok((t2, to_user_view(next_u, Some(next_meta))))
+            end
+          )
+          Ok(view)
+        None:
+          seq = (try Table.get(st, counters_table(), "next_user_seq").map_error(map_table)) or 1
+          uid = "usr_#{pad_seq6(seq)}_#{suffix}"
+          urec = AdminUserRecord(
+            id: uid,
+            email: clean_email,
+            display_name: clean_name,
+            role: clean_role,
+            password_hash: "",
+            created_at: now.to_text
+          )
+          mrec = UserMetaRecord(
+            user_id: uid,
+            active: true,
+            auth_provider: clean_prov,
+            oidc_subject: Some(subject),
+            last_login_at: Some(now.to_text)
+          )
+          meta = Ledger.WriteMeta(
+            principal: clean_email,
+            action: "user.oidc_provision",
+            reason: "JIT provision #{clean_role} via #{clean_prov}",
+            at: now
+          )
+          (_db2, view) = try Ledger.transact(
+            db,
+            meta,
+            "OIDC JIT provision #{clean_email} (#{clean_role})",
+            Json.Object({"id": Json.String(uid), "email": Json.String(clean_email), "role": Json.String(clean_role)}),
+            map_ledger,
+            fn(tx)
+              t1 = try Table.put(tx, users_table(), uid, urec).map_error(map_table)
+              t2 = try Table.put(t1, user_meta_table(), uid, mrec).map_error(map_table)
+              t3 = try Table.put(t2, counters_table(), "next_user_seq", seq + 1).map_error(map_table)
+              Ok((t3, to_user_view(urec, Some(mrec))))
+            end
+          )
+          Ok(view)
+      end
+    end
+  )
+end
+
+## Updates an existing user's RBAC role (`viewer`, `analyst`, `operator`, `admin`).
+fn update_user_role(
+  files: Files,
+  path: Text,
+  clock: Clock,
+  user_id: Text,
+  new_role: Text,
+  principal: Text
+) : Result(UserView, StoreError)
+  clean_role = new_role.trim.ascii_lowercase
+  if not ["viewer", "analyst", "operator", "admin"].contains?(clean_role)
+    return Error(Schema.StoreBadInput(reason: "invalid role '#{new_role}'"))
+  end
+  now = clock.now
+  Ledger.locked(
+    files,
+    path,
+    ledger_schema(),
+    now,
+    map_ledger,
+    fn(db)
+      st = Ledger.store(db)
+      ex = try (try Table.get(st, users_table(), user_id).map_error(map_table)).or_fail(
+        Schema.RecordNotFound(kind: "user", id: user_id)
+      )
+      meta_opt = try Table.get(st, user_meta_table(), user_id).map_error(map_table)
+      next_u = AdminUserRecord(
+        id: ex.id,
+        email: ex.email,
+        display_name: ex.display_name,
+        role: clean_role,
+        password_hash: ex.password_hash,
+        created_at: ex.created_at
+      )
+      meta = Ledger.WriteMeta(
+        principal: principal,
+        action: "user.role.update",
+        reason: "change #{ex.email} role #{ex.role} -> #{clean_role}",
+        at: now
+      )
+      (_db2, view) = try Ledger.transact(
+        db,
+        meta,
+        "role #{ex.email}: #{ex.role} -> #{clean_role}",
+        Json.Object({"id": Json.String(ex.id), "role": Json.String(clean_role)}),
+        map_ledger,
+        fn(tx)
+          t1 = try Table.put(tx, users_table(), ex.id, next_u).map_error(map_table)
+          Ok((t1, to_user_view(next_u, meta_opt)))
+        end
+      )
+      Ok(view)
+    end
+  )
+end
+
+## Enables or disables a user account (preserving existing metadata and role).
+fn set_user_active(
+  files: Files,
+  path: Text,
+  clock: Clock,
+  user_id: Text,
+  active: Bool,
+  principal: Text
+) : Result(UserView, StoreError)
+  now = clock.now
+  Ledger.locked(
+    files,
+    path,
+    ledger_schema(),
+    now,
+    map_ledger,
+    fn(db)
+      st = Ledger.store(db)
+      ex = try (try Table.get(st, users_table(), user_id).map_error(map_table)).or_fail(
+        Schema.RecordNotFound(kind: "user", id: user_id)
+      )
+      old_opt = try Table.get(st, user_meta_table(), user_id).map_error(map_table)
+      next_m = case old_opt
+        Some(om):
+          UserMetaRecord(
+            user_id: ex.id,
+            active: active,
+            auth_provider: om.auth_provider,
+            oidc_subject: om.oidc_subject,
+            last_login_at: om.last_login_at
+          )
+        None:
+          UserMetaRecord(
+            user_id: ex.id,
+            active: active,
+            auth_provider: "local",
+            oidc_subject: None,
+            last_login_at: None
+          )
+      end
+      label = if active: "enable" else: "disable"
+      meta = Ledger.WriteMeta(
+        principal: principal,
+        action: "user.status.update",
+        reason: "#{label} user #{ex.email}",
+        at: now
+      )
+      (_db2, view) = try Ledger.transact(
+        db,
+        meta,
+        "#{label} user #{ex.email}",
+        Json.Object({"id": Json.String(ex.id), "active": Json.Boolean(active)}),
+        map_ledger,
+        fn(tx)
+          t1 = try Table.put(tx, user_meta_table(), ex.id, next_m).map_error(map_table)
+          Ok((t1, to_user_view(ex, Some(next_m))))
+        end
+      )
+      Ok(view)
+    end
+  )
+end
+
+## Records a user's `last_login_at` timestamp in `df_user_meta`.
+fn touch_user_login(files: Files, path: Text, clock: Clock, user_id: Text, principal: Text) : Result(
+  Unit,
+  StoreError
+)
+  return Ok(Unit) if not files.read_only.exists?(path)
+  now = clock.now
+  Ledger.locked(
+    files,
+    path,
+    ledger_schema(),
+    now,
+    map_ledger,
+    fn(db)
+      st = Ledger.store(db)
+      case try Table.get(st, users_table(), user_id).map_error(map_table)
+        None: Ok(Unit)
+        Some(ex):
+          old_opt = try Table.get(st, user_meta_table(), user_id).map_error(map_table)
+          next_m = case old_opt
+            Some(om):
+              UserMetaRecord(
+                user_id: ex.id,
+                active: om.active,
+                auth_provider: om.auth_provider,
+                oidc_subject: om.oidc_subject,
+                last_login_at: Some(now.to_text)
+              )
+            None:
+              UserMetaRecord(
+                user_id: ex.id,
+                active: true,
+                auth_provider: "local",
+                oidc_subject: None,
+                last_login_at: Some(now.to_text)
+              )
+          end
+          meta = Ledger.WriteMeta(
+            principal: principal,
+            action: "user.login",
+            reason: "session login for #{ex.email}",
+            at: now
+          )
+          (_db2, _u) = try Ledger.transact(
+            db,
+            meta,
+            "login #{ex.email}",
+            Json.Object({"id": Json.String(ex.id)}),
+            map_ledger,
+            fn(tx)
+              t1 = try Table.put(tx, user_meta_table(), ex.id, next_m).map_error(map_table)
+              Ok((t1, Unit))
+            end
+          )
+          Ok(Unit)
+      end
+    end
+  )
+end
+
+## Lists all stored scoped API tokens with `secret_hash` redacted (`ReadFiles`-only).
+fn list_api_tokens(rf: ReadFiles, path: Text) : Result(List(ApiTokenView), StoreError)
+  return Ok([]) if not rf.exists?(path)
+  Ledger.read_locked(
+    rf,
+    path,
+    ledger_schema(),
+    map_ledger,
+    fn(db)
+      pairs = try Table.all(Ledger.store(db), api_tokens_table()).map_error(map_table)
+      Ok(pairs.map(fn(p) to_token_view(p.1) end).sort_by_desc(fn(t) (t.created_at, t.id) end))
+    end
+  )
+end
+
+## Looks up a raw `ApiTokenRecord` by token ID for `Arvo.ApiTokens.verify_token` (`ReadFiles`-only).
+fn find_api_token_by_id(rf: ReadFiles, path: Text, token_id: Text) : Result(
+  Option(ApiTokens.ApiTokenRecord),
+  StoreError
+)
+  return Ok(None) if not rf.exists?(path)
+  Ledger.read_locked(
+    rf,
+    path,
+    ledger_schema(),
+    map_ledger,
+    fn(db) Table.get(Ledger.store(db), api_tokens_table(), token_id).map_error(map_table) end
+  )
+end
+
+## Persists a newly minted `ApiTokens.ApiTokenRecord` in an audited MoDB transaction.
+fn store_api_token(
+  files: Files,
+  path: Text,
+  clock: Clock,
+  tok: ApiTokens.ApiTokenRecord,
+  principal: Text
+) : Result(ApiTokenView, StoreError)
+  now = clock.now
+  Ledger.locked(
+    files,
+    path,
+    ledger_schema(),
+    now,
+    map_ledger,
+    fn(db)
+      meta = Ledger.WriteMeta(
+        principal: principal,
+        action: "token.mint",
+        reason: "mint token '#{tok.name}' (#{tok.prefix})",
+        at: now
+      )
+      (_db2, view) = try Ledger.transact(
+        db,
+        meta,
+        "mint token #{tok.id} (#{tok.name})",
+        Json.Object({"id": Json.String(tok.id), "user_id": Json.String(tok.user_id), "prefix": Json.String(tok.prefix)}),
+        map_ledger,
+        fn(tx)
+          t1 = try Table.put(tx, api_tokens_table(), tok.id, tok).map_error(map_table)
+          Ok((t1, to_token_view(tok)))
+        end
+      )
+      Ok(view)
+    end
+  )
+end
+
+## Immediately revokes an API token by setting `revoked_at` in MoDB.
+fn revoke_api_token(
+  files: Files,
+  path: Text,
+  clock: Clock,
+  token_id: Text,
+  principal: Text
+) : Result(ApiTokenView, StoreError)
+  now = clock.now
+  Ledger.locked(
+    files,
+    path,
+    ledger_schema(),
+    now,
+    map_ledger,
+    fn(db)
+      st = Ledger.store(db)
+      ex = try (try Table.get(st, api_tokens_table(), token_id).map_error(map_table)).or_fail(
+        Schema.RecordNotFound(kind: "api_token", id: token_id)
+      )
+      rev = ApiTokens.ApiTokenRecord(
+        id: ex.id,
+        user_id: ex.user_id,
+        org_id: ex.org_id,
+        name: ex.name,
+        prefix: ex.prefix,
+        secret_hash: ex.secret_hash,
+        scopes: ex.scopes,
+        grant_id: ex.grant_id,
+        taint_policy_id: ex.taint_policy_id,
+        expires_at: ex.expires_at,
+        last_used_at: ex.last_used_at,
+        revoked_at: Some(now),
+        created_at: ex.created_at
+      )
+      meta = Ledger.WriteMeta(
+        principal: principal,
+        action: "token.revoke",
+        reason: "revoke token '#{ex.name}' (#{ex.id})",
+        at: now
+      )
+      (_db2, view) = try Ledger.transact(
+        db,
+        meta,
+        "revoke token #{ex.id}",
+        Json.Object({"id": Json.String(ex.id)}),
+        map_ledger,
+        fn(tx)
+          t1 = try Table.put(tx, api_tokens_table(), ex.id, rev).map_error(map_table)
+          Ok((t1, to_token_view(rev)))
+        end
+      )
+      Ok(view)
+    end
+  )
+end
+
+## Lists all DanaBook -> DanaFlow bridge promotion proposals newest first (`ReadFiles`-only).
+fn list_bridge_proposals(rf: ReadFiles, path: Text) : Result(
+  List(BridgeProposalRecord),
+  StoreError
+)
+  return Ok([]) if not rf.exists?(path)
+  Ledger.read_locked(
+    rf,
+    path,
+    ledger_schema(),
+    map_ledger,
+    fn(db)
+      pairs = try Table.all(Ledger.store(db), bridge_proposals_table()).map_error(map_table)
+      Ok(pairs.map(fn(p) p.1 end).sort_by_desc(fn(pr) (pr.proposed_at, pr.id) end))
+    end
+  )
+end
+
+## Looks up a single bridge proposal by ID (`ReadFiles`-only).
+fn get_bridge_proposal(
+  rf: ReadFiles,
+  path: Text,
+  id: Text
+) : Result(Option(BridgeProposalRecord), StoreError)
+  return Ok(None) if not rf.exists?(path)
+  Ledger.read_locked(
+    rf,
+    path,
+    ledger_schema(),
+    map_ledger,
+    fn(db) Table.get(Ledger.store(db), bridge_proposals_table(), id).map_error(map_table) end
+  )
+end
+
+## Stages a new DanaBook notebook cell promotion proposal for operator review.
+fn create_bridge_proposal(
+  files: Files,
+  path: Text,
+  clock: Clock,
+  rng: SecureRandom,
+  asset_key: Text,
+  kind: Text,
+  title: Text,
+  description: Text,
+  source_code: Text,
+  suggested_path: Text,
+  tags: List(Text),
+  schedule: Option(Text),
+  notebook_id: Text,
+  notebook_title: Text,
+  cell_id: Text,
+  source_danabook_url: Option(Text),
+  principal: Text
+) : Result(BridgeProposalRecord, StoreError)
+  clean_key = asset_key.trim
+  return Error(Schema.StoreBadInput(reason: "asset_key is required")) if clean_key.empty?
+  return Error(Schema.StoreBadInput(reason: "source_code is required")) if source_code.trim.empty?
+  clean_kind = if ["dana", "sql", "cmd"].contains?(kind.trim.ascii_lowercase)
+    kind.trim.ascii_lowercase
+  else
+    "dana"
+  end
+  clean_tags = tags.map(fn(t) t.trim.ascii_lowercase end).filter(fn(t) not t.empty? end).unique
+  clean_sched = case schedule
+    Some(s) if not s.trim.empty?: Some(s.trim)
+    Some(_) | None: None
+  end
+  now = clock.now
+  suffix = rng.bytes(3).to_hex
+  Ledger.locked(
+    files,
+    path,
+    ledger_schema(),
+    now,
+    map_ledger,
+    fn(db)
+      st = Ledger.store(db)
+      seq = (try Table.get(st, counters_table(), "next_bridge_seq").map_error(map_table)) or 1
+      pid = "prop_#{pad_seq6(seq)}_#{suffix}"
+      rec = BridgeProposalRecord(
+        id: pid,
+        status: "pending",
+        asset_key: clean_key,
+        kind: clean_kind,
+        title: if title.trim.empty?: clean_key else: title.trim,
+        description: description.trim,
+        source_code: source_code,
+        suggested_path: if suggested_path.trim.empty?: "assets/promoted/#{clean_key}.#{clean_kind}" else: suggested_path.trim,
+        tags: clean_tags,
+        schedule: clean_sched,
+        notebook_id: notebook_id.trim,
+        notebook_title: notebook_title.trim,
+        cell_id: cell_id.trim,
+        source_danabook_url: source_danabook_url,
+        proposed_by: principal,
+        proposed_at: now.to_text,
+        reviewed_by: None,
+        reviewed_at: None,
+        review_note: None,
+        written_files_json: "[]"
+      )
+      meta = Ledger.WriteMeta(
+        principal: principal,
+        action: "bridge.propose",
+        reason: "stage DanaBook cell -> asset '#{clean_key}'",
+        at: now
+      )
+      (_db2, out) = try Ledger.transact(
+        db,
+        meta,
+        "bridge proposal #{pid} for '#{clean_key}'",
+        Json.Object({"id": Json.String(pid), "asset_key": Json.String(clean_key)}),
+        map_ledger,
+        fn(tx)
+          t1 = try Table.put(tx, bridge_proposals_table(), pid, rec).map_error(map_table)
+          t2 = try Table.put(t1, counters_table(), "next_bridge_seq", seq + 1).map_error(map_table)
+          Ok((t2, rec))
+        end
+      )
+      Ok(out)
+    end
+  )
+end
+
+## Updates a staged bridge proposal status (`accepted` or `rejected`) with audit metadata.
+fn update_bridge_proposal_status(
+  files: Files,
+  path: Text,
+  clock: Clock,
+  id: Text,
+  status: Text,
+  reviewed_by: Text,
+  review_note: Option(Text),
+  written_files_json: Text
+) : Result(BridgeProposalRecord, StoreError)
+  clean_status = status.trim.ascii_lowercase
+  if not ["accepted", "rejected"].contains?(clean_status)
+    return Error(Schema.StoreBadInput(reason: "invalid proposal status '#{status}'"))
+  end
+  now = clock.now
+  Ledger.locked(
+    files,
+    path,
+    ledger_schema(),
+    now,
+    map_ledger,
+    fn(db)
+      st = Ledger.store(db)
+      ex = try (try Table.get(st, bridge_proposals_table(), id).map_error(map_table)).or_fail(
+        Schema.RecordNotFound(kind: "bridge_proposal", id: id)
+      )
+      if ex.status != "pending"
+        return Error(
+          Schema.StoreBadInput(reason: "proposal '#{id}' is already #{ex.status}")
+        )
+      end
+      nxt = BridgeProposalRecord(
+        id: ex.id,
+        status: clean_status,
+        asset_key: ex.asset_key,
+        kind: ex.kind,
+        title: ex.title,
+        description: ex.description,
+        source_code: ex.source_code,
+        suggested_path: ex.suggested_path,
+        tags: ex.tags,
+        schedule: ex.schedule,
+        notebook_id: ex.notebook_id,
+        notebook_title: ex.notebook_title,
+        cell_id: ex.cell_id,
+        source_danabook_url: ex.source_danabook_url,
+        proposed_by: ex.proposed_by,
+        proposed_at: ex.proposed_at,
+        reviewed_by: Some(reviewed_by),
+        reviewed_at: Some(now.to_text),
+        review_note: review_note,
+        written_files_json: written_files_json
+      )
+      meta = Ledger.WriteMeta(
+        principal: reviewed_by,
+        action: "bridge.#{clean_status}",
+        reason: "#{clean_status} proposal '#{ex.id}' (#{ex.asset_key})",
+        at: now
+      )
+      (_db2, out) = try Ledger.transact(
+        db,
+        meta,
+        "bridge.#{clean_status} #{ex.id}",
+        Json.Object({"id": Json.String(ex.id), "status": Json.String(clean_status)}),
+        map_ledger,
+        fn(tx)
+          t1 = try Table.put(tx, bridge_proposals_table(), ex.id, nxt).map_error(map_table)
+          Ok((t1, nxt))
+        end
+      )
+      Ok(out)
+    end
+  )
+end
+
 fn must_ok_cp(res: Result(T, StoreError)) : T
   case res
     Ok(v): v
@@ -3681,4 +4530,107 @@ test "ControlPlane sync_manifest is idempotent, preserves cached introspection, 
   cleared_n = must_ok_cp(clear_copilot_messages(files, dbp, clk2, "test"))
   assert cleared_n == 2
   assert must_ok_cp(list_copilot_messages(files.read_only, dbp, 10)).empty?
+
+  # M10 Users, Scoped API Tokens (redacted), and Bridge Proposals round-trip
+  u1 = must_ok_cp(
+    create_user(
+      files,
+      dbp,
+      clk2,
+      rng,
+      "Analyst@Acme.IO",
+      "Dana Analyst",
+      "analyst",
+      "hash_placeholder",
+      "local",
+      None,
+      "admin@danaflow.local"
+    )
+  )
+  assert u1.email == "analyst@acme.io" and u1.role == "analyst" and u1.active
+  u_oidc = must_ok_cp(
+    upsert_oidc_user(
+      files,
+      dbp,
+      clk2,
+      rng,
+      "sso@acme.io",
+      "SSO Viewer",
+      "viewer",
+      "google",
+      "sub_123"
+    )
+  )
+  assert u_oidc.auth_provider == "google" and u_oidc.role == "viewer"
+  u_role = must_ok_cp(update_user_role(files, dbp, clk2, u_oidc.id, "operator", "admin"))
+  assert u_role.role == "operator"
+  u_dis = must_ok_cp(set_user_active(files, dbp, clk2, u_oidc.id, false, "admin"))
+  assert not u_dis.active
+  assert not must_ok_cp(check_user_active(files.read_only, dbp, u_oidc.id))
+
+  issued = case ApiTokens.mint_token(
+    rng,
+    clk2,
+    u1.id,
+    None,
+    "ci-analyst",
+    "df_live",
+    ["assets:read", "metrics:query"],
+    None,
+    Some("role:analyst"),
+    None
+  )
+    Ok(v): v
+    Error(_e): stop "mint token failed"
+  end
+  tv = must_ok_cp(store_api_token(files, dbp, clk2, issued.record, "admin"))
+  assert tv.role == "analyst" and tv.prefix == "df_live"
+  assert tv.revoked_at is None
+  tok_got = must_ok_cp(find_api_token_by_id(files.read_only, dbp, issued.record.id)) or stop "tok"
+  parsed_tok = ApiTokens.parse_raw_token(issued.plaintext_token) or stop "parse tok"
+  assert ApiTokens.verify_token(tok_got, parsed_tok, clk2.now)
+  tv_rev = must_ok_cp(revoke_api_token(files, dbp, clk2, issued.record.id, "admin"))
+  assert tv_rev.revoked_at is Some(_)
+  tok_rev = must_ok_cp(find_api_token_by_id(files.read_only, dbp, issued.record.id)) or stop "tok rev"
+  assert not ApiTokens.verify_token(tok_rev, parsed_tok, clk2.now)
+
+  prop1 = must_ok_cp(
+    create_bridge_proposal(
+      files,
+      dbp,
+      clk2,
+      rng,
+      "course_summary",
+      "dana",
+      "Course Summary",
+      "Promoted from DanaBook",
+      "source s from duckdb(\"lake.duckdb\")\nexport s to table course_summary\n",
+      "assets/promoted/course_summary.dana",
+      ["aggregate"],
+      Some("0 6 * * *"),
+      "nb_1",
+      "Exploration",
+      "cell_1",
+      Some("http://127.0.0.1:8090/notebooks/nb_1"),
+      "analyst@acme.io"
+    )
+  )
+  assert prop1.status == "pending" and prop1.asset_key == "course_summary"
+  prop_acc = must_ok_cp(
+    update_bridge_proposal_status(
+      files,
+      dbp,
+      clk2,
+      prop1.id,
+      "accepted",
+      "operator@acme.io",
+      Some("Looks clean"),
+      "[\"assets/promoted/course_summary.dana\"]"
+    )
+  )
+  assert prop_acc.status == "accepted"
+  govsnap2 = must_ok_cp(read_governance_snapshot(files.read_only, dbp, 40))
+  assert govsnap2.users.size >= 2
+  assert govsnap2.api_tokens.size == 1
+  assert govsnap2.bridge_proposals.size == 1
 end

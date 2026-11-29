@@ -13,6 +13,7 @@ SourceDef(..),
 MetricDef(..),
 RangeRule(..),
 ContractDef(..),
+RoleCeilingOverride(..),
 Manifest(..),
 ConfigError(..),
 config_err_text,
@@ -205,6 +206,12 @@ struct ContractDef
   tags: List(Text)
 end
 
+struct RoleCeilingOverride
+  allow_tags: List(Text)
+  min_group_size: Option(Int)
+  allow_export_paths: List(Text)
+end
+
 struct Manifest
   root_path: Text
   project: ProjectConfig
@@ -215,6 +222,7 @@ struct Manifest
   sensors: List(SensorDef)
   metrics: List(MetricDef)
   contracts: List(ContractDef)
+  role_ceilings: Map(Text, RoleCeilingOverride)
   discovered_secret_vars: List(Text)
 end
 
@@ -1463,6 +1471,41 @@ fn parse_manifest_text(src: Text, host_env: Env) : Result(Manifest, ConfigError)
   sorted_assets = assets.concat(src_assets).sort_by(fn(a) a.key end)
   metrics = try parse_metrics(doc, sorted_assets)
   contracts = try parse_contracts(doc, sorted_assets)
+  rbac_tbl = Toml.obj_table(doc, "rbac")
+  rbac_roles_tbl = Toml.obj_table(rbac_tbl, "role")
+  var role_ceilings = {}
+  for (rk, rv) in rbac_roles_tbl.entries
+    clean_rk = rk.trim.ascii_lowercase
+    if not ["viewer", "analyst", "operator", "admin"].contains?(clean_rk)
+      return Error(
+        ValidationError(
+          reason: "invalid [rbac.role.#{rk}] (must be viewer, analyst, operator, or admin)"
+        )
+      )
+    end
+    case rv
+      Json.Object(rtbl):
+        min_k = Toml.obj_int(rtbl, "min_group_size")
+        case min_k
+          Some(n) if n < 1:
+            return Error(
+              ValidationError(reason: "rbac.role.#{clean_rk}.min_group_size must be >= 1")
+            )
+          Some(_) | None: Unit
+        end
+        ov = RoleCeilingOverride(
+          allow_tags: Toml.obj_str_list(rtbl, "allow_tags").map(fn(t) t.trim.ascii_lowercase end).filter(
+            fn(t) not t.empty? end
+          ).unique,
+          min_group_size: min_k,
+          allow_export_paths: Toml.obj_str_list(rtbl, "allow_export_paths").map(fn(p) p.trim end).filter(
+            fn(p) not p.empty? end
+          ).unique
+        )
+        role_ceilings = role_ceilings.set(clean_rk, ov)
+      Json.Null | Json.Boolean(_) | Json.Number(_) | Json.String(_) | Json.Array(_): Unit
+    end
+  end
   Ok(
     Manifest(
       root_path: "danaflow.toml",
@@ -1474,6 +1517,7 @@ fn parse_manifest_text(src: Text, host_env: Env) : Result(Manifest, ConfigError)
       sensors: parse_sensors(doc),
       metrics: metrics,
       contracts: contracts,
+      role_ceilings: role_ceilings,
       discovered_secret_vars: discovered.unique
     )
   )
@@ -1508,6 +1552,7 @@ fn load_manifest(rf: ReadFiles, toml_path: Text, host_env: Env) : Result(Manifes
       sensors: m.sensors,
       metrics: m.metrics,
       contracts: m.contracts,
+      role_ceilings: m.role_ceilings,
       discovered_secret_vars: m.discovered_secret_vars
     )
   )
@@ -2023,4 +2068,32 @@ test "load_manifest handles includes, env expansion, runkeel/dbt import, and sca
   end
   a_pv = m_src_deps.assets.find(fn(a) a.key == "parquet_view" end) or stop "parquet_view"
   assert a_pv.deps == ["produce_parquet"]
+
+  # Role privacy ceilings ([rbac.role.<name>])
+  m_rbac = case parse_manifest_text(
+    """
+    [project]
+    name = "rbac-test"
+
+    [rbac.role.analyst]
+    allow_tags = ["public", "internal", "aggregate"]
+    min_group_size = 15
+    allow_export_paths = ["exports/analyst/**"]
+
+    [asset.a]
+    cmd = "echo ok"
+    """,
+    Env.of({})
+  )
+    Ok(v): v
+    Error(_ce): stop "rbac manifest failed"
+  end
+  ov_a = m_rbac.role_ceilings.get("analyst") or stop "analyst ceiling missing"
+  assert ov_a.allow_tags == ["public", "internal", "aggregate"]
+  assert ov_a.min_group_size == Some(15)
+  assert ov_a.allow_export_paths == ["exports/analyst/**"]
+  assert parse_manifest_text(
+    "[rbac.role.superuser]\nallow_tags = [\"*\"]\n",
+    Env.of({})
+  ) is Error(_)
 end

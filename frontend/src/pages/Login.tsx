@@ -69,6 +69,17 @@ export default function Login(props: LoginPageProps) {
             {submitting ? "Signing in..." : "Sign in"}
           </button>
         </form>
+
+        {props.oidc_enabled ? (
+          <div className="mt-4 border-t border-slate-800 pt-4">
+            <a
+              href="/auth/oidc/login"
+              className="flex w-full items-center justify-center rounded-lg border border-emerald-600/60 bg-emerald-950/50 px-4 py-2 text-sm font-semibold text-emerald-200 hover:bg-emerald-900/60"
+            >
+              Sign in with {props.oidc_provider || "SSO"}
+            </a>
+          </div>
+        ) : null}
       </div>
     </div>
   );

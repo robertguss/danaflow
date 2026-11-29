@@ -8,11 +8,13 @@ MetricQueryResult(..),
 is_safe_ident?,
 policy_min_group_size,
 effective_min_group_size,
+effective_min_group_size_with_floor,
 sqlite_path_from_uri,
 resolve_asset_db,
 run_sql_json_rows,
 compile_metric_query,
-execute_metric_query
+execute_metric_query,
+execute_metric_query_with_floor
 
 use Command
 use Engine.Executor
@@ -164,6 +166,18 @@ fn effective_min_group_size(rf: ReadFiles, m: Manifest, metric: MetricDef, asset
   else
     base_k
   end
+end
+
+## Computes effective `k` combining metric/policy rules and an optional RBAC role ceiling floor.
+fn effective_min_group_size_with_floor(
+  rf: ReadFiles,
+  m: Manifest,
+  metric: MetricDef,
+  asset: AssetDef,
+  role_floor: Int
+) : Int
+  base = effective_min_group_size(rf, m, metric, asset)
+  if role_floor > base: role_floor else: base
 end
 
 fn agg_expression(metric: MetricDef) : Result(Text, Text)
@@ -372,13 +386,15 @@ fn run_sql_json_rows(
 end
 
 ## Compiles and executes a governed metric query against SQLite or PostgreSQL Virtual Environments.
-fn execute_metric_query(
+## Compiles & runs a governed semantic metric query enforcing at least `role_floor` k-anonymity.
+fn execute_metric_query_with_floor(
   rf: ReadFiles,
   cmd: Command,
   net: Network,
   env: Env,
   m: Manifest,
-  req: MetricQueryRequest
+  req: MetricQueryRequest,
+  role_floor: Int
 ) : Result(MetricQueryResult, Text)
   metric = try (m.metrics.find(fn(mt) mt.key == req.metric_key.trim end)).or_fail(
     "unknown metric '#{req.metric_key}'"
@@ -397,7 +413,7 @@ fn execute_metric_query(
     Some(_) | None: prof.virtual_env
   end
   (uri, dialect) = resolve_asset_db(m, asset, env_name)
-  eff_k = effective_min_group_size(rf, m, metric, asset)
+  eff_k = effective_min_group_size_with_floor(rf, m, metric, asset, role_floor)
   (relation, data_sql, sup_sql_opt) = try compile_metric_query(
     m,
     metric,
@@ -439,6 +455,17 @@ fn execute_metric_query(
       rows: rows
     )
   )
+end
+
+fn execute_metric_query(
+  rf: ReadFiles,
+  cmd: Command,
+  net: Network,
+  env: Env,
+  m: Manifest,
+  req: MetricQueryRequest
+) : Result(MetricQueryResult, Text)
+  execute_metric_query_with_floor(rf, cmd, net, env, m, req, 0)
 end
 
 test "Metrics compiler enforces allowlists, policy k-anonymity, SQL escaping, and suppresses small cells"

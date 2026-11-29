@@ -18,6 +18,8 @@ internal_sse_publish,
 show_login,
 post_login,
 post_logout,
+oidc_login,
+oidc_callback,
 show_asset_graph,
 show_asset_detail,
 show_runs_timeline,
@@ -47,6 +49,19 @@ api_toggle_schedule,
 api_search,
 api_verify_ledger,
 api_reload_manifest,
+api_governance_users,
+api_governance_create_user,
+api_governance_update_user_role,
+api_governance_update_user_status,
+api_governance_tokens,
+api_governance_mint_token,
+api_governance_revoke_token,
+api_governance_role_policy,
+api_bridge_open_in_danabook,
+api_bridge_list_proposals,
+api_bridge_create_proposal,
+api_bridge_accept_proposal,
+api_bridge_reject_proposal,
 MetricCatalogView(..),
 MetricsStudioProps(..),
 show_metrics_studio,
@@ -82,6 +97,7 @@ job_worker_tick,
 job_recovery_tick
 
 use Api
+use Arvo.ApiTokens
 use Arvo.Auth
 use Arvo.Changeset
 use Arvo.Flash
@@ -91,8 +107,12 @@ use Arvo.Live
 use Arvo.Modb.Sessions
 use Arvo.Session
 use Auth.Guard
+use Auth.Oidc
+use Auth.Rbac
 use Command
+use Crypto
 use Date
+use Engine.Bridge
 use Engine.CiDiff
 use Engine.Contracts
 use Engine.Copilot
@@ -108,8 +128,10 @@ use Mcp.Server
 use Store.ControlPlane
 use Store.Schema{
   AlertReceipt,
+  ApiTokenView,
   AssetRecord,
   AuditItem,
+  BridgeProposalRecord,
   CheckRecord,
   CopilotMessageRecord,
   DashboardCardRecord,
@@ -122,6 +144,7 @@ use Store.Schema{
   StageWorldMeta,
   StepRunRecord,
   StoreError,
+  UserView,
   VirtualEnvSnapshot,
   db_path,
   sessions_db_path,
@@ -139,6 +162,7 @@ struct AuthInfo
   display_name: Text
   role: Text
   mode: Text
+  scopes: List(Text)
 end
 
 struct SharedProps
@@ -203,6 +227,10 @@ struct GovernanceProps
   search_query: Text
   search_hits: List(SearchHitView)
   doctor_json: Json
+  users: List(UserView)
+  api_tokens: List(ApiTokenView)
+  bridge_proposals: List(BridgeProposalRecord)
+  role_policies: Json
 end
 
 struct MetricCatalogView
@@ -291,6 +319,8 @@ end
 struct LoginProps
   auth_required: Bool
   default_email: Text
+  oidc_enabled: Bool
+  oidc_provider: Option(Text)
 end
 
 enum AppError
@@ -441,8 +471,14 @@ fn make_shared(
   mcp_url = "http://127.0.0.1:#{port}/mcp"
   u_json = case principal_opt
     Some(p):
-      AuthInfo(id: p.id, email: p.email, display_name: p.display_name, role: p.role, mode: p.mode)
-        .to_json
+      AuthInfo(
+        id: p.id,
+        email: p.email,
+        display_name: p.display_name,
+        role: p.role,
+        mode: p.mode,
+        scopes: p.scopes
+      ).to_json
     None: Json.Null
   end
   {
@@ -466,13 +502,26 @@ fn project_name_ro(rf: ReadFiles, env: Env) : Text
   end
 end
 
-fn require_auth_for_mutation(
+fn require_action(
   req: Api.Request,
   rf: ReadFiles,
   clock: Clock,
-  env: Env
+  env: Env,
+  min_role: Text,
+  scope: Text
 ) : Result(Guard.OperatorPrincipal, AppError)
-  p = try Guard.authorize_request(req, rf, clock, env).map_error(map_guard)
+  Guard.authorize_action(req, rf, clock, env, min_role, scope).map_error(map_guard)
+end
+
+fn require_mutation_action(
+  req: Api.Request,
+  rf: ReadFiles,
+  clock: Clock,
+  env: Env,
+  min_role: Text,
+  scope: Text
+) : Result(Guard.OperatorPrincipal, AppError)
+  p = try require_action(req, rf, clock, env, min_role, scope)
   case p.session
     Some(sess):
       if not Auth.require_csrf(req, sess)
@@ -481,6 +530,15 @@ fn require_auth_for_mutation(
     None: Unit
   end
   Ok(p)
+end
+
+fn require_auth_for_mutation(
+  req: Api.Request,
+  rf: ReadFiles,
+  clock: Clock,
+  env: Env
+) : Result(Guard.OperatorPrincipal, AppError)
+  require_mutation_action(req, rf, clock, env, "operator", "assets:write")
 end
 
 fn publish_ws(res: Api.Response, reason: Text) : Api.Response
@@ -599,9 +657,12 @@ fn show_login(req: Api.Request, rf: ReadFiles, clock: Clock, env: Env) : Result(
   end
   fk = flash_key(env)
   (flash, had_f) = Flash.take(req, fk)
+  oidc_st = Oidc.load_oidc_settings(env)
   props = LoginProps(
     auth_required: Guard.auth_required?(env),
-    default_email: (env.get("DANAFLOW_ADMIN_EMAIL") or "admin@danaflow.local").trim
+    default_email: (env.get("DANAFLOW_ADMIN_EMAIL") or "admin@danaflow.local").trim,
+    oidc_enabled: oidc_st is Some(_),
+    oidc_provider: oidc_st.map(fn(s) Oidc.provider_display_name(s.provider) end)
   )
   res = Inertia.render(
     req,
@@ -642,6 +703,13 @@ fn post_login(req: Api.Request, files: Files, rng: SecureRandom, clock: Clock, e
         Inertia.validation_error(req, rng, key, "/login", {"email": ["Invalid credentials"]}, sec?)
       )
   end
+  active? = try ControlPlane.check_user_active(files.read_only, dbp, user.id).map_error(map_store)
+  if not active?
+    return Ok(
+      Inertia.validation_error(req, rng, key, "/login", {"email": ["Account is disabled"]}, sec?)
+    )
+  end
+  _touched = ControlPlane.touch_user_login(files, dbp, clock, user.id, user.email)
   scfg = Session.SessionConfig(cookie_name: "danaflow_session", ttl_seconds: 1209600, secure?: sec?)
   (sess, cookie_val) = try Sessions.create(
     files,
@@ -685,6 +753,72 @@ fn post_logout(req: Api.Request, files: Files, clock: Clock, env: Env) : Result(
       end
     Error(_): Ok(Inertia.redirect("/login"))
   end
+end
+
+## `GET /auth/oidc/login` — Redirects browser to configured OIDC/OAuth2 provider with PKCE.
+fn oidc_login(
+  req: Api.Request,
+  rng: SecureRandom,
+  clock: Clock,
+  net: Network,
+  env: Env
+) : Result(Api.Response, AppError)
+  key = try Guard.app_secret_key(env).map_error(map_guard)
+  ret = Api.query_param(req, "return_to")
+  Oidc.start_sso_login(env, key, rng, clock, net, ret).map_error(
+    fn(reason) AppBadRequest(reason: reason) end
+  )
+end
+
+## `GET /auth/oidc/callback` — Verifies provider token/claims, JIT-provisions user, and creates session.
+fn oidc_callback(
+  req: Api.Request,
+  files: Files,
+  rng: SecureRandom,
+  clock: Clock,
+  net: Network,
+  env: Env
+) : Result(Api.Response, AppError)
+  key = try Guard.app_secret_key(env).map_error(map_guard)
+  (st, cfg, ident) = try Oidc.complete_sso_callback(env, req, key, clock, net).map_error(
+    fn(reason) AppBadRequest(reason: "OIDC login failed: #{reason}") end
+  )
+  jit_role = Oidc.resolve_jit_role(st, ident.email)
+  uview = try ControlPlane.upsert_oidc_user(
+    files,
+    db_path(env),
+    clock,
+    rng,
+    ident.email,
+    ident.name or ident.email,
+    jit_role,
+    ident.provider_id,
+    ident.subject
+  ).map_error(map_store)
+  if not uview.active
+    return Error(AppForbidden(reason: "user account '#{uview.email}' is disabled"))
+  end
+  sec? = Guard.secure_cookies?(env)
+  scfg = Guard.session_cfg(env)
+  (sess, cookie_val) = try Sessions.create(
+    files,
+    sessions_db_path(env),
+    rng,
+    clock,
+    key,
+    uview.id,
+    scfg
+  ).map_error(fn(e) AppServerFailed(reason: "session create failed: #{e}") end)
+  pname = Oidc.provider_display_name(st.provider)
+  redir = Flash.attach(
+    Inertia.redirect(ident.return_to),
+    rng,
+    key,
+    Flash.with_notice("Signed in via #{pname} as #{uview.email} (#{uview.role})"),
+    sec?
+  )
+  res = Auth.login_response(redir, sess, cookie_val, scfg)
+  Ok(Oidc.clear_state_cookie(res, cfg))
 end
 
 ## `GET /` — Asset Graph & Column/Privacy Lineage Control Plane (`ReadFiles`-only).
@@ -1038,7 +1172,7 @@ fn api_list_metrics(
   clock: Clock,
   env: Env
 ) : Result(Api.Response, AppError)
-  _p = try Guard.authorize_request(req, rf, clock, env).map_error(map_guard)
+  _p = try require_action(req, rf, clock, env, "viewer", "metrics:read")
   m = try Config.load_manifest(rf, Runner.manifest_path(env), env).map_error(
     fn(e) AppServerFailed(reason: Config.config_err_text(e)) end
   )
@@ -1066,7 +1200,7 @@ fn api_query_metric(
   clock: Clock,
   env: Env
 ) : Result(Api.Response, AppError)
-  _p = try require_auth_for_mutation(req, rf, clock, env)
+  p = try require_mutation_action(req, rf, clock, env, "analyst", "metrics:query")
   body = try parse_body(req)
   mk = case body.text_at("metric")
     Some(s) if not s.trim.empty?: s.trim
@@ -1081,6 +1215,11 @@ fn api_query_metric(
   m = try Config.load_manifest(rf, Runner.manifest_path(env), env).map_error(
     fn(e) AppServerFailed(reason: Config.config_err_text(e)) end
   )
+  role_floor = if p.role == "admin"
+    0
+  else
+    Rbac.ceiling_min_group_size(Rbac.ceiling_for_role(p.role, m))
+  end
   qreq = Metrics.MetricQueryRequest(
     metric_key: mk,
     dimensions: dims,
@@ -1088,7 +1227,7 @@ fn api_query_metric(
     limit: lim,
     virtual_env: venv
   )
-  qres = try Metrics.execute_metric_query(rf, cmd, net, env, m, qreq).map_error(
+  qres = try Metrics.execute_metric_query_with_floor(rf, cmd, net, env, m, qreq, role_floor).map_error(
     fn(e) AppBadRequest(reason: e) end
   )
   Ok(Api.json_response(200, qres.to_json))
@@ -1101,7 +1240,7 @@ fn api_list_dashboards(
   clock: Clock,
   env: Env
 ) : Result(Api.Response, AppError)
-  _p = try Guard.authorize_request(req, rf, clock, env).map_error(map_guard)
+  _p = try require_action(req, rf, clock, env, "viewer", "metrics:read")
   dbp = db_path(env)
   cards = if rf.exists?(dbp)
     try ControlPlane.list_dashboards(rf, dbp).map_error(map_store)
@@ -1119,7 +1258,7 @@ fn api_save_dashboard(
   rng: SecureRandom,
   env: Env
 ) : Result(Api.Response, AppError)
-  p = try require_auth_for_mutation(req, files.read_only, clock, env)
+  p = try require_mutation_action(req, files.read_only, clock, env, "analyst", "dashboards:write")
   body = try parse_body(req)
   title = (body.text_at("title") or "").trim
   return Error(AppBadRequest(reason: "title is required")) if title.empty?
@@ -1166,7 +1305,7 @@ fn api_delete_dashboard(
   env: Env,
   id: Text
 ) : Result(Api.Response, AppError)
-  p = try require_auth_for_mutation(req, files.read_only, clock, env)
+  p = try require_mutation_action(req, files.read_only, clock, env, "analyst", "dashboards:write")
   deleted = try ControlPlane.delete_dashboard_card(
     files,
     db_path(env),
@@ -1331,7 +1470,7 @@ fn api_sync_source(
   env: Env,
   key: Text
 ) : Result(Api.Response, AppError)
-  p = try require_auth_for_mutation(req, files.read_only, clock, env)
+  p = try require_mutation_action(req, files.read_only, clock, env, "operator", "sources:write")
   body = try parse_body(req)
   m = try Config.load_manifest(files.read_only, Runner.manifest_path(env), env).map_error(
     fn(e) AppServerFailed(reason: Config.config_err_text(e)) end
@@ -1367,7 +1506,7 @@ fn api_reset_source_watermark(
   env: Env,
   key: Text
 ) : Result(Api.Response, AppError)
-  p = try require_auth_for_mutation(req, files.read_only, clock, env)
+  p = try require_mutation_action(req, files.read_only, clock, env, "operator", "sources:write")
   m = try Config.load_manifest(files.read_only, Runner.manifest_path(env), env).map_error(
     fn(e) AppServerFailed(reason: Config.config_err_text(e)) end
   )
@@ -1408,7 +1547,7 @@ fn api_source_quarantine(
   key: Text,
   limit: Option(Text)
 ) : Result(Api.Response, AppError)
-  _p = try Guard.authorize_request(req, rf, clock, env).map_error(map_guard)
+  _p = try require_action(req, rf, clock, env, "viewer", "assets:read")
   m = try Config.load_manifest(rf, Runner.manifest_path(env), env).map_error(
     fn(e) AppServerFailed(reason: Config.config_err_text(e)) end
   )
@@ -1432,7 +1571,7 @@ fn api_ci_diff(
   rng: SecureRandom,
   env: Env
 ) : Result(Api.Response, AppError)
-  p = try require_auth_for_mutation(req, files.read_only, clock, env)
+  p = try require_mutation_action(req, files.read_only, clock, env, "analyst", "contracts:read")
   body = try parse_body(req)
   opts = CiDiff.CiDiffOptions(
     base_env: (body.text_at("base_env") or "prod").trim,
@@ -1525,7 +1664,7 @@ fn api_list_contracts(
   clock: Clock,
   env: Env
 ) : Result(Api.Response, AppError)
-  _p = try Guard.authorize_request(req, rf, clock, env).map_error(map_guard)
+  _p = try require_action(req, rf, clock, env, "viewer", "contracts:read")
   m = try Config.load_manifest(rf, Runner.manifest_path(env), env).map_error(
     fn(e) AppServerFailed(reason: Config.config_err_text(e)) end
   )
@@ -1568,7 +1707,7 @@ fn api_verify_contracts(
   clock: Clock,
   env: Env
 ) : Result(Api.Response, AppError)
-  p = try require_auth_for_mutation(req, files.read_only, clock, env)
+  p = try require_mutation_action(req, files.read_only, clock, env, "operator", "contracts:write")
   m = try Config.load_manifest(files.read_only, Runner.manifest_path(env), env).map_error(
     fn(e) AppServerFailed(reason: Config.config_err_text(e)) end
   )
@@ -1614,7 +1753,7 @@ fn api_blast_radius(
   env: Env,
   asset: Text
 ) : Result(Api.Response, AppError)
-  _p = try Guard.authorize_request(req, rf, clock, env).map_error(map_guard)
+  _p = try require_action(req, rf, clock, env, "viewer", "contracts:read")
   m = try Config.load_manifest(rf, Runner.manifest_path(env), env).map_error(
     fn(e) AppServerFailed(reason: Config.config_err_text(e)) end
   )
@@ -1746,7 +1885,7 @@ fn api_copilot_ask(
   clock: Clock,
   env: Env
 ) : Result(Api.Response, AppError)
-  p = try require_auth_for_mutation(req, files.read_only, clock, env)
+  p = try require_mutation_action(req, files.read_only, clock, env, "analyst", "copilot:use")
   body = try parse_body(req)
   q = (body.text_at("question") or "").trim
   if q.empty?
@@ -1783,7 +1922,7 @@ fn api_copilot_triage(
   clock: Clock,
   env: Env
 ) : Result(Api.Response, AppError)
-  p = try require_auth_for_mutation(req, files.read_only, clock, env)
+  p = try require_mutation_action(req, files.read_only, clock, env, "analyst", "copilot:use")
   body = try parse_body(req)
   run_opt = case body.text_at("run_id")
     Some(s) if not s.trim.empty?: Some(s.trim)
@@ -1823,7 +1962,7 @@ fn api_copilot_history(
   clock: Clock,
   env: Env
 ) : Result(Api.Response, AppError)
-  _p = try Guard.authorize_request(req, rf, clock, env).map_error(map_guard)
+  _p = try require_action(req, rf, clock, env, "viewer", "assets:read")
   rows = try ControlPlane.list_copilot_messages(rf, db_path(env), 30).map_error(map_store)
   Ok(Api.json_response(200, Json.Object({"history": rows.to_json})))
 end
@@ -1835,7 +1974,7 @@ fn api_copilot_clear(
   clock: Clock,
   env: Env
 ) : Result(Api.Response, AppError)
-  p = try require_auth_for_mutation(req, files.read_only, clock, env)
+  p = try require_mutation_action(req, files.read_only, clock, env, "analyst", "copilot:use")
   removed = try ControlPlane.clear_copilot_messages(files, db_path(env), clock, p.email).map_error(
     map_store
   )
@@ -1896,6 +2035,25 @@ fn show_governance_audit(
 
   fk = flash_key(env)
   (flash, had_f) = Flash.take(req, fk)
+  eff_m = case man_res
+    Ok(m): m
+    Error(_):
+      case Config.parse_manifest_text("", env)
+        Ok(m0): m0
+        Error(_): stop "empty manifest"
+      end
+  end
+  role_pols = Json.Array(Rbac.all_roles.map(fn(r) Rbac.role_policy_json(r, eff_m) end))
+  vis_tokens = if Rbac.role_at_least?(principal.role, "admin")
+    snap.api_tokens
+  else
+    snap.api_tokens.filter(fn(t) t.user_id == principal.id end)
+  end
+  vis_users = if Rbac.role_at_least?(principal.role, "admin")
+    snap.users
+  else
+    snap.users.filter(fn(u) u.id == principal.id end)
+  end
   props = GovernanceProps(
     ledger_verified: led_ok,
     ledger_tip_hash: tip,
@@ -1905,7 +2063,11 @@ fn show_governance_audit(
     audit_feed: audit,
     search_query: clean_q,
     search_hits: hits,
-    doctor_json: doc_j
+    doctor_json: doc_j,
+    users: vis_users,
+    api_tokens: vis_tokens,
+    bridge_proposals: snap.bridge_proposals,
+    role_policies: role_pols
   )
   res = Inertia.render(
     req,
@@ -1922,7 +2084,7 @@ fn api_list_assets(req: Api.Request, rf: ReadFiles, clock: Clock, env: Env) : Re
   Api.Response,
   AppError
 )
-  _p = try Guard.authorize_request(req, rf, clock, env).map_error(map_guard)
+  _p = try require_action(req, rf, clock, env, "viewer", "assets:read")
   assets = try ControlPlane.list_assets(rf, db_path(env)).map_error(map_store)
   Ok(Api.json_response(200, Json.Object({"assets": assets.to_json})))
 end
@@ -1937,7 +2099,26 @@ fn api_asset_preview(
   env: Env,
   key: Text
 ) : Result(Api.Response, AppError)
-  _p = try Guard.authorize_request(req, rf, clock, env).map_error(map_guard)
+  p = try require_action(req, rf, clock, env, "analyst", "assets:preview")
+  m = try Config.load_manifest(rf, Runner.manifest_path(env), env).map_error(
+    fn(e) AppServerFailed(reason: Config.config_err_text(e)) end
+  )
+  manifest_tags = case m.assets.find(fn(a) a.key == key end)
+    Some(a): a.tags
+    None: []
+  end
+  stored_tags = case ControlPlane.get_asset(rf, db_path(env), key)
+    Ok(Some(sa)): sa.privacy_tags
+    Ok(None) | Error(_): []
+  end
+  eff_tags = manifest_tags.concat(stored_tags).unique
+  if not Rbac.can_preview_asset?(p.role, m, eff_tags)
+    return Error(
+      AppForbidden(
+        reason: "role '#{p.role}' ceiling blocks previewing sensitive asset '#{key}' (tags: #{eff_tags.join(", ")})"
+      )
+    )
+  end
   j = try Runner.preview_asset_data(rf, cmd, net, env, key).map_error(
     fn(e) AppNotFound(reason: e) end
   )
@@ -1954,7 +2135,7 @@ fn api_export_parquet(
   env: Env,
   key: Text
 ) : Result(Api.Response, AppError)
-  _p = try require_auth_for_mutation(req, files.read_only, clock, env)
+  _p = try require_mutation_action(req, files.read_only, clock, env, "operator", "exports:write")
   body = try parse_body(req)
   out_opt = case body.text_at("output_path")
     Some(s) if not s.trim.empty?: Some(s.trim)
@@ -1997,7 +2178,7 @@ fn api_inspect_parquet(
   clock: Clock,
   env: Env
 ) : Result(Api.Response, AppError)
-  _p = try Guard.authorize_request(req, rf, clock, env).map_error(map_guard)
+  _p = try require_action(req, rf, clock, env, "viewer", "assets:read")
   body = try parse_body(req)
   path_raw = (body.text_at("path") or "").trim
   if path_raw.empty?
@@ -2021,7 +2202,7 @@ fn api_column_lineage(
   asset_key: Option(Text),
   column: Option(Text)
 ) : Result(Api.Response, AppError)
-  _p = try Guard.authorize_request(req, rf, clock, env).map_error(map_guard)
+  _p = try require_action(req, rf, clock, env, "viewer", "assets:read")
   j = try Runner.build_lineage_payload(rf, cmd, net, env, asset_key, column).map_error(
     fn(e) AppBadRequest(reason: e) end
   )
@@ -2033,7 +2214,7 @@ fn api_plan(req: Api.Request, rf: ReadFiles, clock: Clock, env: Env) : Result(
   Api.Response,
   AppError
 )
-  _p = try Guard.authorize_request(req, rf, clock, env).map_error(map_guard)
+  _p = try require_action(req, rf, clock, env, "viewer", "assets:read")
   body = try parse_body(req)
   sels = str_list_field(body, "selectors")
   fa = body.text_at("from_asset")
@@ -2058,7 +2239,7 @@ fn api_doctor(req: Api.Request, rf: ReadFiles, cmd: Command, net: Network, clock
   Api.Response,
   AppError
 )
-  _p = try Guard.authorize_request(req, rf, clock, env).map_error(map_guard)
+  _p = try require_action(req, rf, clock, env, "viewer", "assets:read")
   m = try Config.load_manifest(rf, Runner.manifest_path(env), env).map_error(
     fn(e) AppServerFailed(reason: Config.config_err_text(e)) end
   )
@@ -2081,7 +2262,7 @@ fn api_materialize(
   rng: SecureRandom,
   env: Env
 ) : Result(Api.Response, AppError)
-  p = try require_auth_for_mutation(req, files.read_only, clock, env)
+  p = try require_mutation_action(req, files.read_only, clock, env, "operator", "runs:write")
   body = try parse_body(req)
   sels = str_list_field(body, "selectors")
   fa = body.text_at("from_asset")
@@ -2141,7 +2322,7 @@ fn api_stage(
   rng: SecureRandom,
   env: Env
 ) : Result(Api.Response, AppError)
-  p = try require_auth_for_mutation(req, files.read_only, clock, env)
+  p = try require_mutation_action(req, files.read_only, clock, env, "operator", "worlds:write")
   body = try parse_body(req)
   sels = str_list_field(body, "selectors")
   label = body.text_at("label") or "UI Stage Preview"
@@ -2188,7 +2369,7 @@ fn api_backfill(
   rng: SecureRandom,
   env: Env
 ) : Result(Api.Response, AppError)
-  p = try require_auth_for_mutation(req, files.read_only, clock, env)
+  p = try require_mutation_action(req, files.read_only, clock, env, "operator", "runs:write")
   body = try parse_body(req)
   ak = (body.text_at("asset_key") or "").trim
   return Error(AppBadRequest(reason: "asset_key is required")) if ak.empty?
@@ -2223,7 +2404,7 @@ fn api_get_run(req: Api.Request, rf: ReadFiles, clock: Clock, env: Env, id: Text
   Api.Response,
   AppError
 )
-  _p = try Guard.authorize_request(req, rf, clock, env).map_error(map_guard)
+  _p = try require_action(req, rf, clock, env, "viewer", "runs:read")
   dbp = db_path(env)
   r = try (try ControlPlane.get_run(rf, dbp, id).map_error(map_store)).or_fail(
     AppNotFound(reason: "run '#{id}' not found")
@@ -2249,7 +2430,7 @@ fn api_resume_run(
   env: Env,
   id: Text
 ) : Result(Api.Response, AppError)
-  p = try require_auth_for_mutation(req, files.read_only, clock, env)
+  p = try require_mutation_action(req, files.read_only, clock, env, "operator", "runs:write")
   dbp = db_path(env)
   steps = try ControlPlane.list_step_runs(files.read_only, dbp, id).map_error(map_store)
   resume_step = steps.find(fn(s) s.status == "failed" or s.status == "skipped" or s.status == "pending" end)
@@ -2279,7 +2460,7 @@ fn api_cancel_run(
   env: Env,
   id: Text
 ) : Result(Api.Response, AppError)
-  p = try require_auth_for_mutation(req, files.read_only, clock, env)
+  p = try require_mutation_action(req, files.read_only, clock, env, "operator", "runs:write")
   r = try ControlPlane.cancel_run(files, db_path(env), clock, id, p.email).map_error(map_store)
   Ok(publish_ws(Api.json_response(200, Json.Object({"run": r.to_json})), "run.cancelled"))
 end
@@ -2289,7 +2470,7 @@ fn api_run_proof(req: Api.Request, rf: ReadFiles, clock: Clock, env: Env, id: Te
   Api.Response,
   AppError
 )
-  _p = try Guard.authorize_request(req, rf, clock, env).map_error(map_guard)
+  _p = try require_action(req, rf, clock, env, "viewer", "runs:read")
   receipt = try ControlPlane.build_proof_receipt(rf, db_path(env), id).map_error(map_store)
   Ok(Api.json_response(200, receipt))
 end
@@ -2299,7 +2480,7 @@ fn api_list_worlds(req: Api.Request, rf: ReadFiles, clock: Clock, env: Env) : Re
   Api.Response,
   AppError
 )
-  _p = try Guard.authorize_request(req, rf, clock, env).map_error(map_guard)
+  _p = try require_action(req, rf, clock, env, "viewer", "assets:read")
   ws = try ControlPlane.list_worlds(rf, db_path(env)).map_error(map_store)
   Ok(Api.json_response(200, Json.Object({"worlds": ws.to_json})))
 end
@@ -2309,7 +2490,7 @@ fn api_world_diff(req: Api.Request, rf: ReadFiles, clock: Clock, env: Env, wid: 
   Api.Response,
   AppError
 )
-  _p = try Guard.authorize_request(req, rf, clock, env).map_error(map_guard)
+  _p = try require_action(req, rf, clock, env, "viewer", "assets:read")
   wm = try (try ControlPlane.get_world_meta(rf, db_path(env), wid).map_error(map_store)).or_fail(
     AppNotFound(reason: "world '#{wid}' not found")
   )
@@ -2328,7 +2509,7 @@ fn api_propose_world(
   env: Env,
   wid: Text
 ) : Result(Api.Response, AppError)
-  _p = try require_auth_for_mutation(req, files.read_only, clock, env)
+  _p = try require_mutation_action(req, files.read_only, clock, env, "operator", "worlds:write")
   body = try parse_body(req)
   sum = body.text_at("summary") or "Stage checks verified"
   res_j = try ControlPlane.stage_propose_promotion(files, db_path(env), clock, wid, sum).map_error(
@@ -2347,7 +2528,7 @@ fn api_promote_world(
   env: Env,
   wid: Text
 ) : Result(Api.Response, AppError)
-  p = try require_auth_for_mutation(req, files.read_only, clock, env)
+  p = try require_mutation_action(req, files.read_only, clock, env, "operator", "worlds:write")
   body = try parse_body(req)
   target_env = body.text_at("target_env") or "prod"
   snap = try Runner.promote_world_live(files, cmd, net, clock, env, wid, target_env, p.email).map_error(
@@ -2364,7 +2545,7 @@ fn api_drop_world(
   env: Env,
   wid: Text
 ) : Result(Api.Response, AppError)
-  p = try require_auth_for_mutation(req, files.read_only, clock, env)
+  p = try require_mutation_action(req, files.read_only, clock, env, "operator", "worlds:write")
   wm = try ControlPlane.drop_stage_world(files, db_path(env), clock, wid, p.email).map_error(
     map_store
   )
@@ -2380,7 +2561,7 @@ fn api_rollback_env(
   clock: Clock,
   env: Env
 ) : Result(Api.Response, AppError)
-  p = try require_auth_for_mutation(req, files.read_only, clock, env)
+  p = try require_mutation_action(req, files.read_only, clock, env, "operator", "worlds:write")
   body = try parse_body(req)
   ver = case body.int_at("version")
     Some(v): v
@@ -2401,7 +2582,7 @@ fn api_toggle_schedule(
   env: Env,
   key: Text
 ) : Result(Api.Response, AppError)
-  p = try require_auth_for_mutation(req, files.read_only, clock, env)
+  p = try require_mutation_action(req, files.read_only, clock, env, "operator", "schedules:write")
   body = try parse_body(req)
   en = body.bool_at("enabled") or false
   rec = try ControlPlane.toggle_schedule(files, db_path(env), clock, key, en, p.email).map_error(
@@ -2418,7 +2599,7 @@ fn api_search(
   env: Env,
   q: Option(Text)
 ) : Result(Api.Response, AppError)
-  _p = try Guard.authorize_request(req, rf, clock, env).map_error(map_guard)
+  _p = try require_action(req, rf, clock, env, "viewer", "assets:read")
   clean_q = (q or "").trim
   hits = try ControlPlane.search_control_plane(rf, db_path(env), clean_q, 25).map_error(map_store)
   Ok(Api.json_response(200, Json.Object({"query": Json.String(clean_q), "hits": hits.to_json})))
@@ -2429,7 +2610,7 @@ fn api_verify_ledger(req: Api.Request, rf: ReadFiles, clock: Clock, env: Env) : 
   Api.Response,
   AppError
 )
-  _p = try Guard.authorize_request(req, rf, clock, env).map_error(map_guard)
+  _p = try require_action(req, rf, clock, env, "viewer", "governance:read")
   rep = try ControlPlane.verify_ledger(rf, db_path(env)).map_error(map_store)
   Ok(
     Api.json_response(
@@ -2453,7 +2634,7 @@ fn api_reload_manifest(
   clock: Clock,
   env: Env
 ) : Result(Api.Response, AppError)
-  p = try require_auth_for_mutation(req, files.read_only, clock, env)
+  p = try require_mutation_action(req, files.read_only, clock, env, "operator", "assets:write")
   (_m, _pl, synced, _g) = try Runner.load_and_sync(files, cmd, net, clock, env, true, p.email).map_error(
     fn(e) AppServerFailed(reason: e) end
   )
@@ -2463,6 +2644,230 @@ fn api_reload_manifest(
       "manifest.reload"
     )
   )
+end
+
+## `GET /api/governance/users` — Lists RBAC users (`admin`-only, password hashes excluded).
+fn api_governance_users(
+  req: Api.Request,
+  rf: ReadFiles,
+  clock: Clock,
+  env: Env
+) : Result(Api.Response, AppError)
+  _p = try require_action(req, rf, clock, env, "admin", "governance:read")
+  users = try ControlPlane.list_users(rf, db_path(env)).map_error(map_store)
+  Ok(Api.json_response(200, Json.Object({"users": users.to_json})))
+end
+
+## `POST /api/governance/users` — Creates a local/SSO RBAC user (`admin`-only).
+fn api_governance_create_user(
+  req: Api.Request,
+  files: Files,
+  clock: Clock,
+  rng: SecureRandom,
+  env: Env
+) : Result(Api.Response, AppError)
+  p = try require_mutation_action(req, files.read_only, clock, env, "admin", "governance:write")
+  body = try parse_body(req)
+  email = (body.text_at("email") or "").trim
+  return Error(AppBadRequest(reason: "email is required")) if email.empty?
+  display_name = (body.text_at("display_name") or email).trim
+  role = (body.text_at("role") or "viewer").trim.ascii_lowercase
+  if not Rbac.valid_role?(role)
+    return Error(AppBadRequest(reason: "invalid role '#{role}' (expected viewer, analyst, operator, or admin)"))
+  end
+  raw_pw = (body.text_at("password") or "").trim
+  phash = if raw_pw.empty?
+    ""
+  else
+    try Crypto.hash_password(raw_pw, rng.bytes(16)).map_error(
+      fn(e) AppServerFailed(reason: "password hash failed: #{e}") end
+    )
+  end
+  prov = if raw_pw.empty?: "sso" else: "local"
+  u = try ControlPlane.create_user(
+    files,
+    db_path(env),
+    clock,
+    rng,
+    email,
+    display_name,
+    role,
+    phash,
+    prov,
+    None,
+    p.email
+  ).map_error(map_store)
+  Ok(publish_ws(Api.json_response(201, Json.Object({"user": u.to_json})), "governance.user.created"))
+end
+
+## `POST /api/governance/users/:id/role` — Updates a user's RBAC role (`admin`-only).
+fn api_governance_update_user_role(
+  req: Api.Request,
+  files: Files,
+  clock: Clock,
+  env: Env,
+  id: Text
+) : Result(Api.Response, AppError)
+  p = try require_mutation_action(req, files.read_only, clock, env, "admin", "governance:write")
+  body = try parse_body(req)
+  role = (body.text_at("role") or "").trim.ascii_lowercase
+  if not Rbac.valid_role?(role)
+    return Error(AppBadRequest(reason: "invalid role '#{role}'"))
+  end
+  u = try ControlPlane.update_user_role(files, db_path(env), clock, id, role, p.email).map_error(
+    map_store
+  )
+  Ok(publish_ws(Api.json_response(200, Json.Object({"user": u.to_json})), "governance.user.updated"))
+end
+
+## `POST /api/governance/users/:id/status` — Enables or disables a user account (`admin`-only).
+fn api_governance_update_user_status(
+  req: Api.Request,
+  files: Files,
+  clock: Clock,
+  env: Env,
+  id: Text
+) : Result(Api.Response, AppError)
+  p = try require_mutation_action(req, files.read_only, clock, env, "admin", "governance:write")
+  body = try parse_body(req)
+  active? = case body.bool_at("active")
+    Some(b): b
+    None: return Error(AppBadRequest(reason: "boolean 'active' is required"))
+  end
+  if id == p.id and not active?
+    return Error(AppBadRequest(reason: "cannot disable your own active user account"))
+  end
+  u = try ControlPlane.set_user_active(files, db_path(env), clock, id, active?, p.email).map_error(
+    map_store
+  )
+  Ok(publish_ws(Api.json_response(200, Json.Object({"user": u.to_json})), "governance.user.updated"))
+end
+
+## `GET /api/governance/tokens` — Lists scoped API tokens (`admin` sees all; others see own tokens).
+fn api_governance_tokens(
+  req: Api.Request,
+  rf: ReadFiles,
+  clock: Clock,
+  env: Env
+) : Result(Api.Response, AppError)
+  p = try require_action(req, rf, clock, env, "viewer", "governance:read")
+  all_toks = try ControlPlane.list_api_tokens(rf, db_path(env)).map_error(map_store)
+  vis = if Rbac.role_at_least?(p.role, "admin")
+    all_toks
+  else
+    all_toks.filter(fn(t) t.user_id == p.id end)
+  end
+  Ok(Api.json_response(200, Json.Object({"tokens": vis.to_json})))
+end
+
+## `POST /api/governance/tokens` — Mints a revocable `df_live_*` or `df_agent_*` scoped API token.
+fn api_governance_mint_token(
+  req: Api.Request,
+  files: Files,
+  clock: Clock,
+  rng: SecureRandom,
+  env: Env
+) : Result(Api.Response, AppError)
+  p = try require_mutation_action(req, files.read_only, clock, env, "viewer", "governance:read")
+  body = try parse_body(req)
+  name = (body.text_at("name") or "").trim
+  return Error(AppBadRequest(reason: "token name is required")) if name.empty?
+  raw_pfx = (body.text_at("prefix") or "df_live").trim.ascii_lowercase
+  prefix = if ["df_live", "df_agent"].contains?(raw_pfx)
+    raw_pfx
+  else
+    return Error(AppBadRequest(reason: "prefix must be 'df_live' or 'df_agent'"))
+  end
+  target_uid = (body.text_at("user_id") or p.id).trim
+  is_admin? = Rbac.role_at_least?(p.role, "admin")
+  if target_uid != p.id and not is_admin?
+    return Error(AppForbidden(reason: "only admin can mint tokens for another user"))
+  end
+  req_role = (body.text_at("role") or p.role).trim.ascii_lowercase
+  if not Rbac.valid_role?(req_role)
+    return Error(AppBadRequest(reason: "invalid role '#{req_role}'"))
+  end
+  if not is_admin? and Rbac.role_level(req_role) > Rbac.role_level(p.role)
+    return Error(AppForbidden(reason: "cannot mint token above your own role '#{p.role}'"))
+  end
+  req_scopes = str_list_field(body, "scopes")
+  eff_scopes = if req_scopes.empty?
+    Rbac.default_scopes_for_role(req_role)
+  else
+    req_scopes
+  end
+  if not Rbac.scope_subset_of_role?(req_role, eff_scopes)
+    return Error(AppBadRequest(reason: "requested scopes exceed role '#{req_role}' defaults"))
+  end
+  if not is_admin? and eff_scopes.any?(fn(s) not Rbac.principal_has_scope?(p.scopes, s) end)
+    return Error(AppForbidden(reason: "requested scopes exceed caller's scopes"))
+  end
+  exp_opt = case body.int_at("expires_in_days")
+    Some(d) if d > 0: Some(clock.now + (d * 86400).seconds)
+    Some(_) | None: None
+  end
+  issued = try ApiTokens.mint_token(
+    rng,
+    clock,
+    target_uid,
+    None,
+    name,
+    prefix,
+    eff_scopes,
+    None,
+    Some("role:#{req_role}"),
+    exp_opt
+  ).map_error(fn(e) AppBadRequest(reason: ApiTokens.to_text(e)) end)
+  tv = try ControlPlane.store_api_token(files, db_path(env), clock, issued.record, p.email).map_error(
+    map_store
+  )
+  Ok(
+    publish_ws(
+      Api.json_response(
+        201,
+        Json.Object({"token": tv.to_json, "plaintext_token": Json.String(issued.plaintext_token)})
+      ),
+      "governance.token.minted"
+    )
+  )
+end
+
+## `POST /api/governance/tokens/:id/revoke` — Immediately revokes an API token.
+fn api_governance_revoke_token(
+  req: Api.Request,
+  files: Files,
+  clock: Clock,
+  env: Env,
+  id: Text
+) : Result(Api.Response, AppError)
+  p = try require_mutation_action(req, files.read_only, clock, env, "viewer", "governance:read")
+  dbp = db_path(env)
+  tok = try (try ControlPlane.find_api_token_by_id(files.read_only, dbp, id).map_error(map_store)).or_fail(
+    AppNotFound(reason: "api token '#{id}' not found")
+  )
+  if tok.user_id != p.id and not Rbac.role_at_least?(p.role, "admin")
+    return Error(AppForbidden(reason: "only admin or token owner may revoke token '#{id}'"))
+  end
+  tv = try ControlPlane.revoke_api_token(files, dbp, clock, id, p.email).map_error(map_store)
+  Ok(publish_ws(Api.json_response(200, Json.Object({"token": tv.to_json})), "governance.token.revoked"))
+end
+
+## `GET /api/governance/role-policy/:role` — Returns effective ceiling and `dana.policy` text.
+fn api_governance_role_policy(
+  req: Api.Request,
+  rf: ReadFiles,
+  clock: Clock,
+  env: Env,
+  role: Text
+) : Result(Api.Response, AppError)
+  _p = try require_action(req, rf, clock, env, "viewer", "governance:read")
+  if not Rbac.valid_role?(role)
+    return Error(AppBadRequest(reason: "invalid role '#{role}'"))
+  end
+  m = try Config.load_manifest(rf, Runner.manifest_path(env), env).map_error(
+    fn(e) AppServerFailed(reason: Config.config_err_text(e)) end
+  )
+  Ok(Api.json_response(200, Rbac.role_policy_json(role, m)))
 end
 
 ## `POST /webhooks/sensor/:name` — Webhook sensor trigger endpoint.
@@ -2476,7 +2881,7 @@ fn webhook_sensor(
   env: Env,
   name: Text
 ) : Result(Api.Response, AppError)
-  _p = try Guard.authorize_request(req, files.read_only, clock, env).map_error(map_guard)
+  _p = try require_action(req, files.read_only, clock, env, "operator", "runs:write")
   m = try Config.load_manifest(files.read_only, Runner.manifest_path(env), env).map_error(
     fn(e) AppServerFailed(reason: Config.config_err_text(e)) end
   )
@@ -2561,4 +2966,172 @@ fn job_recovery_tick(
   _reconciled = try ControlPlane.reconcile_orphaned_runs(files, dbp, clock, Runner.pid_epoch(env))
     .map_error(fn(e) store_err_text(e) end)
   Ok(Unit)
+end
+
+## `POST /api/bridge/open-in-danabook` — Hands off an asset, metric, or run session + role policy to DanaBook.
+fn api_bridge_open_in_danabook(
+  req: Api.Request,
+  rf: ReadFiles,
+  net: Network,
+  clock: Clock,
+  env: Env
+) : Result(Api.Response, AppError)
+  p = try require_mutation_action(req, rf, clock, env, "analyst", "assets:read")
+  body = try parse_body(req)
+  m = try Config.load_manifest(rf, Runner.manifest_path(env), env).map_error(
+    fn(e) AppServerFailed(reason: Config.config_err_text(e)) end
+  )
+  df_url = case env.get("DANAFLOW_PUBLIC_URL")
+    Some(u) if not u.trim.empty?: Some(u.trim)
+    Some(_) | None:
+      case req.header("Host")
+        Some(h) if not h.trim.empty?: Some("http://#{h.trim}")
+        Some(_) | None: None
+      end
+  end
+  out = try Bridge.open_in_danabook(
+    rf,
+    net,
+    env,
+    m,
+    p,
+    body.text_at("asset_key"),
+    body.text_at("metric_key"),
+    body.text_at("run_id"),
+    df_url
+  ).map_error(fn(reason) AppBadRequest(reason: reason) end)
+  Ok(Api.json_response(200, out))
+end
+
+## `GET /api/bridge/proposals` — Lists staged DanaBook -> DanaFlow notebook promotion proposals.
+fn api_bridge_list_proposals(
+  req: Api.Request,
+  rf: ReadFiles,
+  clock: Clock,
+  env: Env
+) : Result(Api.Response, AppError)
+  _p = try require_action(req, rf, clock, env, "viewer", "assets:read")
+  props = try ControlPlane.list_bridge_proposals(rf, db_path(env)).map_error(map_store)
+  Ok(Api.json_response(200, Json.Object({"proposals": props.to_json})))
+end
+
+## `POST /api/bridge/proposals` — Stages a DanaBook cell promotion proposal for operator review.
+fn api_bridge_create_proposal(
+  req: Api.Request,
+  files: Files,
+  clock: Clock,
+  rng: SecureRandom,
+  env: Env
+) : Result(Api.Response, AppError)
+  p = try require_mutation_action(req, files.read_only, clock, env, "analyst", "bridge:propose")
+  body = try parse_body(req)
+  ak = (body.text_at("asset_key") or "").trim.ascii_lowercase
+  if not Bridge.is_valid_asset_key?(ak)
+    return Error(AppBadRequest(reason: "invalid asset_key '#{ak}' (must match ^[a-z][a-z0-9_]*$)"))
+  end
+  src = body.text_at("source_code") or ""
+  return Error(AppBadRequest(reason: "source_code is required")) if src.trim.empty?
+  kind = (body.text_at("kind") or "dana").trim.ascii_lowercase
+  title = (body.text_at("title") or ak).trim
+  desc = (body.text_at("description") or "").trim
+  sug_p = (body.text_at("suggested_path") or "assets/promoted/#{ak}.#{kind}").trim
+  tags = str_list_field(body, "tags")
+  sched = body.text_at("schedule")
+  nb_id = (body.text_at("notebook_id") or "").trim
+  nb_title = (body.text_at("notebook_title") or "").trim
+  cid = (body.text_at("cell_id") or "").trim
+  dbk_url = case body.text_at("source_danabook_url")
+    Some(s) if not s.trim.empty?: Some(s.trim)
+    Some(_) | None: None
+  end
+  rec = try ControlPlane.create_bridge_proposal(
+    files,
+    db_path(env),
+    clock,
+    rng,
+    ak,
+    kind,
+    title,
+    desc,
+    src,
+    sug_p,
+    tags,
+    sched,
+    nb_id,
+    nb_title,
+    cid,
+    dbk_url,
+    p.email
+  ).map_error(map_store)
+  Ok(publish_ws(Api.json_response(201, Json.Object({"proposal": rec.to_json})), "bridge.proposal.created"))
+end
+
+## `POST /api/bridge/proposals/:id/accept` — Writes promoted asset files, updates modular TOML, and syncs MoDB.
+fn api_bridge_accept_proposal(
+  req: Api.Request,
+  files: Files,
+  cmd: Command,
+  net: Network,
+  clock: Clock,
+  env: Env,
+  id: Text
+) : Result(Api.Response, AppError)
+  p = try require_mutation_action(req, files.read_only, clock, env, "operator", "bridge:review")
+  dbp = db_path(env)
+  prop = try (try ControlPlane.get_bridge_proposal(files.read_only, dbp, id).map_error(map_store))
+    .or_fail(AppNotFound(reason: "bridge proposal '#{id}' not found"))
+  if prop.status != "pending"
+    return Error(AppBadRequest(reason: "proposal '#{id}' is already #{prop.status}"))
+  end
+  body = try parse_body(req)
+  written = try Bridge.accept_proposal_files(files, Runner.manifest_path(env), prop).map_error(
+    fn(reason) AppBadRequest(reason: reason) end
+  )
+  next_prop = try ControlPlane.update_bridge_proposal_status(
+    files,
+    dbp,
+    clock,
+    id,
+    "accepted",
+    p.email,
+    body.text_at("note"),
+    written.to_json.to_text
+  ).map_error(map_store)
+  _sync = try Runner.load_and_sync(files, cmd, net, clock, env, true, p.email).map_error(
+    fn(e) AppServerFailed(reason: e) end
+  )
+  Ok(
+    publish_ws(
+      Api.json_response(200, Json.Object({"proposal": next_prop.to_json, "written_files": written.to_json})),
+      "bridge.proposal.accepted"
+    )
+  )
+end
+
+## `POST /api/bridge/proposals/:id/reject` — Marks a staged bridge proposal rejected without file writes.
+fn api_bridge_reject_proposal(
+  req: Api.Request,
+  files: Files,
+  clock: Clock,
+  env: Env,
+  id: Text
+) : Result(Api.Response, AppError)
+  p = try require_mutation_action(req, files.read_only, clock, env, "operator", "bridge:review")
+  body = try parse_body(req)
+  next_prop = try ControlPlane.update_bridge_proposal_status(
+    files,
+    db_path(env),
+    clock,
+    id,
+    "rejected",
+    p.email,
+    body.text_at("note"),
+    "[]"
+  ).map_error(map_store)
+  Ok(
+    publish_ws(
+      Api.json_response(200, Json.Object({"proposal": next_prop.to_json})),
+      "bridge.proposal.rejected"
+    )
+  )
 end

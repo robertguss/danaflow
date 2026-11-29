@@ -3,9 +3,9 @@
 
 Copies a project manifest directory into an isolated temporary workspace and
 verifies fail-closed startup security, Render-style secret derivation, /health,
-unauthenticated rejection, Bearer API + MCP (33 tools, 7 resources) + ledger
+unauthenticated rejection, Bearer API + MCP (35 tools, 7 resources) + ledger
 verification, POST /login session cookies + X-XSRF-TOKEN CSRF enforcement,
-and MoDB + session persistence across server restarts.
+scoped revocable RBAC tokens, and MoDB + session persistence across server restarts.
 """
 
 from __future__ import annotations
@@ -419,7 +419,7 @@ def check_bearer_api_mcp_ledger(base_url: str, token: str) -> tuple[CheckResult,
         and isinstance(assets, list)
         and len(assets) > 0
         and st_tools == 200
-        and len(tools) == 33
+        and len(tools) == 35
         and st_res == 200
         and len(resources) == 7
         and st_ledger == 200
@@ -557,6 +557,66 @@ def check_restart_persistence(
         server2.stop()
 
 
+def check_scoped_rbac_tokens(base_url: str, admin_token: str) -> CheckResult:
+    admin_hdrs = {
+        "Authorization": f"Bearer {admin_token}",
+        "Content-Type": "application/json",
+    }
+    mint_body = json.dumps({
+        "name": "smoke-analyst",
+        "role": "analyst",
+        "prefix": "df_live",
+    }).encode("utf-8")
+    st_mint, _h1, b_mint = http_request(
+        f"{base_url}/api/governance/tokens",
+        method="POST",
+        headers=admin_hdrs,
+        body=mint_body,
+    )
+    mint_json = parse_json_bytes(b_mint) if st_mint in (200, 201) else {}
+    tok_id = str(mint_json.get("token", {}).get("id", "") or "")
+    plaintext = str(mint_json.get("plaintext_token", "") or "")
+
+    st_read = 0
+    st_mut = 0
+    st_revoke = 0
+    st_after = 0
+    if plaintext and tok_id:
+        analyst_hdrs = {
+            "Authorization": f"Bearer {plaintext}",
+            "Content-Type": "application/json",
+        }
+        st_read, _h2, _b2 = http_request(f"{base_url}/api/assets", headers=analyst_hdrs)
+        st_mut, _h3, _b3 = http_request(
+            f"{base_url}/api/materialize",
+            method="POST",
+            headers=analyst_hdrs,
+            body=b"{}",
+        )
+        st_revoke, _h4, _b4 = http_request(
+            f"{base_url}/api/governance/tokens/{urllib.parse.quote(tok_id)}/revoke",
+            method="POST",
+            headers=admin_hdrs,
+        )
+        st_after, _h5, _b5 = http_request(f"{base_url}/api/assets", headers=analyst_hdrs)
+
+    ok = (
+        st_mint == 201
+        and bool(tok_id)
+        and plaintext.startswith("df_live_")
+        and st_read == 200
+        and st_mut == 403
+        and st_revoke == 200
+        and st_after == 401
+    )
+    detail = (
+        f"mint={st_mint}, token_id={tok_id or 'none'}, "
+        f"analyst_assets={st_read}, analyst_materialize={st_mut}, "
+        f"revoke={st_revoke}, post_revoke_assets={st_after}"
+    )
+    return CheckResult("scoped_rbac_tokens", ok, detail)
+
+
 def main(argv: list[str]) -> int:
     args = parse_args(argv)
     script_dir = os.path.dirname(os.path.abspath(__file__))
@@ -626,13 +686,16 @@ def main(argv: list[str]) -> int:
             )
             pre_restart_entries = max(pre_restart_entries, ledger_after_reload)
             checks.append(c7)
+
+            # Check 8: scoped analyst token mint, RBAC enforcement, and revocation.
+            checks.append(check_scoped_rbac_tokens(base_url, SMOKE_API_TOKEN))
         except Exception as exc:  # noqa: BLE001
             checks.append(CheckResult("server_lifecycle", False, str(exc)))
         finally:
             if server1 is not None:
                 server1.stop()
 
-        # Check 8: restart server #2 against the same MoDB + session DB and verify persistence.
+        # Check 9: restart server #2 against the same MoDB + session DB and verify persistence.
         if server1 is not None and session_cookies.get("danaflow_session"):
             try:
                 checks.append(
@@ -651,13 +714,13 @@ def main(argv: list[str]) -> int:
                 )
             except Exception as exc:  # noqa: BLE001
                 checks.append(CheckResult("restart_persistence", False, str(exc)))
-        elif len(checks) < 8:
+        elif len(checks) < 9:
             checks.append(
                 CheckResult("restart_persistence", False, "skipped because server1/login check failed")
             )
 
     passed_count = sum(1 for item in checks if item.passed)
-    total_count = 8
+    total_count = 9
     all_ok = len(checks) == total_count and passed_count == total_count
     report = {
         "ok": all_ok,

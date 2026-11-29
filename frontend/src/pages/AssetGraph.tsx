@@ -2,6 +2,7 @@ import { Link, router } from "@inertiajs/react";
 import { useMemo, useState } from "react";
 import type { AssetGraphPageProps } from "../arvo.gen";
 import ControlShell from "../components/ControlShell";
+import OpenInDanaBookButton from "../components/OpenInDanaBookButton";
 import LineageCanvas from "../components/LineageCanvas";
 import StageDiffDrawer from "../components/StageDiffDrawer";
 import { jsonHeaders } from "../lib/csrf";
@@ -144,6 +145,7 @@ export default function AssetGraph(props: AssetGraphPageProps) {
             >
               {busyAction === "stage" ? "Staging..." : "Stage Preview"}
             </button>
+            <OpenInDanaBookButton />
           </div>
         </div>
 

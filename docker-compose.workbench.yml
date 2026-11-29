@@ -1,0 +1,56 @@
+services:
+  danabook:
+    build:
+      context: ../danabook
+      dockerfile: Dockerfile
+    image: ghcr.io/robertguss/danabook:latest
+    ports:
+      - "8080:8080"
+    environment:
+      PORT: "8080"
+      DANABOOK_BIND: "0.0.0.0"
+      DANABOOK_AUTH: "required"
+      DANABOOK_AUTH_TOKEN: "${DANABOOK_AUTH_TOKEN:-workbench-danabook-token-change-me}"
+      DANAFLOW_URL: "http://danaflow:8095"
+      DANAFLOW_API_TOKEN: "${DANAFLOW_API_TOKEN:-workbench-danaflow-token-change-me}"
+    volumes:
+      - danabook-data:/var/data
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+
+  danaflow:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: ghcr.io/robertguss/danaflow:latest
+    depends_on:
+      danabook:
+        condition: service_healthy
+    ports:
+      - "8095:8095"
+    environment:
+      PORT: "8095"
+      DANAFLOW_BIND: "0.0.0.0"
+      DANAFLOW_AUTH: "required"
+      DANAFLOW_ENV: "prod"
+      ARVO_SECRET_KEY: "${ARVO_SECRET_KEY:-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef}"
+      DANAFLOW_API_TOKEN: "${DANAFLOW_API_TOKEN:-workbench-danaflow-token-change-me}"
+      DANAFLOW_ADMIN_EMAIL: "${DANAFLOW_ADMIN_EMAIL:-admin@danaflow.local}"
+      DANAFLOW_ADMIN_PASSWORD: "${DANAFLOW_ADMIN_PASSWORD:-workbench-admin-password-123}"
+      DANABOOK_URL: "http://danabook:8080"
+      DANABOOK_API_TOKEN: "${DANABOOK_AUTH_TOKEN:-workbench-danabook-token-change-me}"
+      DANAFLOW_PUBLIC_URL: "http://127.0.0.1:8095"
+    volumes:
+      - danaflow-data:/var/data
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8095/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  danabook-data:
+  danaflow-data:
